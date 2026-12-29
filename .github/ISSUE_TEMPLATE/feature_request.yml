@@ -1,0 +1,17 @@
+name: An idea
+description: Something the mirror could do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+      description: The mirror only shows what DSH does and passes prompts on. It runs no model and no tools.
+    validations:
+      required: true

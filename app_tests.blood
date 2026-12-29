@@ -42,6 +42,14 @@ test "App lists the sessions once connected and opens the newest one that isn't 
     assert orders(mut a) == [.List { cookie: "c=1" }, .Follow { session: "main", parent: "" }]
 }
 
+test "App prefers the newest session of its own folder" {
+    let a = App.new("http://h/?token=t", "", Ids.new(7, 1_000))
+    a.here = "/mine"
+    let mine = Session { cwd: "/mine", ..session("mine", "Mine", "") }
+    let _ = a.receive(.Sessions([session("newer", "Newer", ""), mine.clone(), session("older", "", "")]))
+    assert a.open == "mine"
+}
+
 test "App opens the session asked for, by the start of its ID" {
     assert connected("oth").open == "other"
     let none = App.new("http://h/?token=t", "nope", Ids.new(7, 1_000))

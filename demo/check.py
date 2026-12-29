@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Drives the built program in a terminal of its own, against the demo host.
+
+    demo/check.py ./dsh-mirror-blood
+
+It reads the screen the way a terminal would, so it checks what a person sees.
+"""
+import fcntl
+import os
+import pty
+import re
+import select
+import signal
+import struct
+import sys
+import tempfile
+import termios
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from host import Host  # noqa: E402
+
+WAIT = 15
+UP, DOWN, ESCAPE, CTRL = "\x1b[A", "\x1b[B", "\x1b", lambda letter: chr(ord(letter) - 96)
+SEQUENCE = re.compile(r"\x1b\[([?<>=]?)([\d;:]*)[ -/]*([@-~])|\x1b[\]P_^X].*?(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[^\[\]P_^X()]|([^\x1b])", re.S)
+
+
+class Mirror:
+    """The program, and the screen it draws."""
+
+    def __init__(self, program, *args, cols=120, rows=40, **env):
+        self.cols, self.rows = cols, rows
+        self.cells, self.at, self.rest, self.status = {}, [0, 0], "", None
+        self.pid, self.terminal = pty.fork()
+        if self.pid == 0:
+            try:
+                os.execve(program, [program, *args], {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor", **env})
+            finally:
+                os._exit(127)
+        fcntl.ioctl(self.terminal, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+        os.kill(self.pid, signal.SIGWINCH)
+
+    def read(self, seconds=0.05):
+        if not select.select([self.terminal], [], [], seconds)[0]:
+            return True
+        try:
+            data = os.read(self.terminal, 65536)
+        except OSError:  # Linux says this when the program has ended.
+            return False
+        self.draw(self.rest + data.decode("utf-8", "ignore"))
+        return bool(data)
+
+    def draw(self, text):
+        # Keep a sequence that isn't complete for the next read.
+        cut = text.rfind("\x1b")
+        whole = cut < 0 or SEQUENCE.match(text, cut)
+        self.rest = "" if whole else text[cut:]
+        for private, numbers, final, char in SEQUENCE.findall(text if whole else text[:cut]):
+            n = [int(p or 0) for p in re.split("[;:]", numbers)] if numbers else [0]
+            step = max(n[0], 1)
+            if char == "\r":
+                self.at[1] = 0
+            elif char == "\n":
+                self.at[0] += 1
+            elif char and char >= " ":
+                self.put(char)
+            elif private or not final:
+                continue
+            elif final in "Hf":
+                self.at = [step - 1, max(n[1] if len(n) > 1 else 1, 1) - 1]
+            elif final in "ABCD":
+                axis, sign = {"A": (0, -1), "B": (0, 1), "C": (1, 1), "D": (1, -1)}[final]
+                self.at[axis] += sign * step
+            elif final == "G":
+                self.at[1] = step - 1
+            elif final == "d":
+                self.at[0] = step - 1
+            elif final == "b":
+                for _ in range(step):
+                    self.put(self.last)
+            elif final == "J":
+                self.cells = {} if n[0] >= 2 else {k: v for k, v in self.cells.items() if k < tuple(self.at)}
+            elif final in "KX":
+                end = self.cols if final == "K" else self.at[1] + step
+                for col in range(self.at[1], end):
+                    self.cells.pop((self.at[0], col), None)
+
+    def put(self, char):
+        self.last = char
+        self.cells[tuple(self.at)] = char
+        self.at[1] += 1
+
+    def screen(self):
+        return "\n".join("".join(self.cells.get((r, c), " ") for c in range(self.cols)).rstrip() for r in range(self.rows))
+
+    def until(self, what, test):
+        end = time.time() + WAIT
+        while time.time() < end:
+            if test():
+                return
+            if not self.read() or self.ended():
+                break
+        raise AssertionError(f"{what}\n{self.screen()}")
+
+    def ended(self):
+        if self.status is None:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.status = os.waitstatus_to_exitcode(status)
+        return self.status is not None
+
+    def sees(self, *texts):
+        for text in texts:
+            self.until(f"never showed {text!r}", lambda: text in self.screen())
+
+    def loses(self, text):
+        self.until(f"still shows {text!r}", lambda: text not in self.screen())
+
+    def press(self, *keys):
+        for key in keys:
+            os.write(self.terminal, key.encode())
+            # An escape key on its own is told from a sequence by the pause after it.
+            end = time.time() + 0.12
+            while time.time() < end:
+                self.read(0.02)
+
+    def quits(self):
+        os.write(self.terminal, (CTRL("c") * 2).encode())
+        end = time.time() + WAIT
+        while time.time() < end:
+            self.read()
+            if self.ended():
+                assert self.status == 0, f"ended with {self.status}"
+                return
+        raise AssertionError(f"didn't quit\n{self.screen()}")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        if self.status is None:
+            os.kill(self.pid, signal.SIGKILL)
+        # Close first: a program can't end while its terminal still holds output that nobody reads.
+        os.close(self.terminal)
+        if self.status is None:
+            os.waitpid(self.pid, 0)
+
+
+def serve(**options):
+    host = Host(**options)
+    threading.Thread(target=host.serve_forever, daemon=True).start()
+    return host
+
+
+def shows_a_session(program):
+    host = serve()
+    with Mirror(program, DSH_MIRROR_URL=host.url) as mirror:
+        mirror.sees("● live", "Speed up the export job", "TODOS", "◐ Check memory on 2M rows", "42.8k of 128k", "deepseek-flash")
+        mirror.sees("loads every row into memory before", "200k │      36 s │   4 s", "✓ The output is identical")
+        assert "**" not in mirror.screen() and "demo-token" not in mirror.screen()
+        mirror.press("Is it **done**?", "\r")
+        mirror.sees("working", "You said: Is it done?", "● live")
+        assert host.prompts == [("export-1", "queue", "Is it **done**?")]
+        mirror.quits()
+
+
+def works_on_a_phone(program):
+    host = serve()
+    with Mirror(program, "--url", host.url, cols=54, rows=30) as mirror:
+        mirror.sees("The output is identical")
+        mirror.press(CTRL("b"))
+        mirror.sees("Type to search", "Rename the billing tables")
+        mirror.press("flake")
+        mirror.loses("Rename the billing tables")
+        mirror.press("\r")
+        mirror.sees("Here is a made-up answer.")
+        mirror.press(CTRL("b"), "export", "\r")
+        mirror.sees("The output is identical")
+        mirror.press(CTRL("o"))
+        mirror.sees("Loaded older messages")
+        for _ in range(8):
+            mirror.press("\x1b[5~")
+        mirror.sees("Which jobs run at night?")
+        mirror.quits()
+
+
+def steers_and_stops(program):
+    host = serve(busy=True)
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("working")
+        mirror.press(CTRL("s"), "Shorter", "\r")
+        mirror.sees("You said: Shorter")
+        mirror.quits()
+    assert host.prompts == [("export-1", "steer", "Shorter")]
+    host = serve(busy=True)
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("working")
+        mirror.press(CTRL("c"))
+        mirror.sees("● live", "again to quit")
+        mirror.press(" ")
+        assert host.cancels == ["export-1"]
+        mirror.quits()
+
+
+def only_watches(program):
+    host = serve(busy=True)
+    with Mirror(program, "--read-only", "--session", "bill", "--url", host.url) as mirror:
+        mirror.sees("Rename the billing tables", "Watching only")
+        mirror.press("hello", "\r")
+        mirror.sees("only watches")
+        mirror.quits()
+    assert not host.prompts and not host.cancels
+
+
+def survives_trouble(program):
+    host = serve()
+    with Mirror(program, "--url", host.url.replace("demo", "old")) as mirror:
+        mirror.sees("DSH refused the token")
+        mirror.quits()
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("● live", "The output is identical")
+        host.stop()
+        mirror.sees("reconnecting", "The output is identical")
+        serve(port=host.server_port)
+        mirror.sees("● live")
+        mirror.quits()
+
+
+def fake_npx(folder, script):
+    """A PATH on which npx is `script`, so that nothing is downloaded."""
+    npx = Path(folder, "npx")
+    npx.write_text(f"#!/bin/sh\n{script}\n")
+    npx.chmod(0o755)
+    return f"{folder}:/usr/bin:/bin"
+
+
+def ends(pid_file):
+    pid, end = int(Path(pid_file).read_text()), time.time() + WAIT
+    while time.time() < end:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        time.sleep(0.05)
+    os.kill(pid, signal.SIGKILL)
+    raise AssertionError("the DSH that the mirror started is still running")
+
+
+def starts_and_stops_dsh(program):
+    with tempfile.TemporaryDirectory() as folder:
+        pid_file, host = f"{folder}/pid", Path(__file__).parent.resolve() / "host.py"
+        path = fake_npx(folder, f"echo $$ > {pid_file}; exec {sys.executable} {host}")
+        with Mirror(program, PATH=path, DSH_MIRROR_URL="") as mirror:
+            mirror.sees("● live", "Speed up the export job")
+            mirror.quits()
+        ends(pid_file)
+        # Even a mirror that is killed leaves nothing behind.
+        with Mirror(program, PATH=path, DSH_MIRROR_URL="") as mirror:
+            mirror.sees("● live")
+        ends(pid_file)
+        path = fake_npx(folder, "echo 'Error: listen EADDRINUSE: address already in use 127.0.0.1:3080' >&2; exit 1")
+        with Mirror(program, PATH=path, DSH_MIRROR_URL="") as mirror:
+            mirror.sees("DSH isn't running", "--port 0")
+            mirror.quits()
+
+
+CHECKS = [shows_a_session, works_on_a_phone, steers_and_stops, only_watches, survives_trouble, starts_and_stops_dsh]
+
+
+def run(check, program):
+    start = time.time()
+    try:
+        check(program)
+    except Exception as failure:
+        return f"FAIL {check.__name__}: {type(failure).__name__}: {failure}"
+    return f"ok   {check.__name__} ({time.time() - start:.1f} s)"
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    built = str(Path(sys.argv[1]).resolve())
+    with ThreadPoolExecutor(len(CHECKS)) as pool:
+        results = list(pool.map(lambda check: run(check, built), CHECKS))
+    print("\n".join(results))
+    sys.exit(any(result.startswith("FAIL") for result in results))

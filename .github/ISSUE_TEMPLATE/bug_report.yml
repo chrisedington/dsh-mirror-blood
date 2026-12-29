@@ -1,0 +1,27 @@
+name: Something is wrong
+description: The mirror crashes, shows something wrong or doesn't do what it says.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**Leave out DSH's address and its token.** Whoever has them can use your DSH."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we see it too?
+      description: If it also happens with `demo/host.py`, say so. That makes it much easier to fix.
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: dsh-mirror-blood --version, DSH's version, your system and terminal
+    validations:
+      required: true

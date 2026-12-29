@@ -23,6 +23,8 @@ pub struct App {
     pub shown: Shown
     /// How the next prompt goes in while a turn is running.
     pub mode: PromptMode
+    /// The folder this program runs in. Its newest session is the first to open.
+    pub here: str
     /// Prompts and cancelling are off for every session.
     pub watch_only: bool
     /// The session list has the keyboard, and `cursor` is on one of its rows.
@@ -70,6 +72,7 @@ pub fn App.new(address: str, wanted: str, move ids: Ids) -> App {
         input: tui.TextInputState.multiline()
         shown: Shown {}
         mode: .Queue
+        here: ""
         watch_only: false
         browsing: false
         cursor: 0
@@ -261,7 +264,8 @@ priv fn App.read_older(mut a: App) {
     a.outbox.push(.Older { cookie: a.cookie.clone(), session: a.open.clone(), parent: a.open_parent(), before: a.timeline.first_seq })
 }
 
-/// The session from the command line, or else the newest one that a person started.
+/// The session from the command line, or else the newest one that a person started, in this folder if
+/// there is one.
 priv fn App.open_first(mut a: App) {
     if a.sessions.is_empty() { return }
     if !a.wanted.is_empty() {
@@ -275,6 +279,9 @@ priv fn App.open_first(mut a: App) {
         a.notice = "There is no session ${one_line(a.wanted)}, so this is the newest one"
     }
     let pick = ""
+    for s in a.sessions {
+        if s.cwd == a.here && s.parent.is_empty() && pick.is_empty() && !s.blank { pick = s.id.clone() }
+    }
     for s in a.sessions {
         if s.parent.is_empty() && pick.is_empty() && !s.blank { pick = s.id.clone() }
     }

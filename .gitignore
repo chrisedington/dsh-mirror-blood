@@ -8,3 +8,4 @@
 *.obj
 /dsh_mirror
 /dsh-mirror-blood
+__pycache__/

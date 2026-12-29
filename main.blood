@@ -153,6 +153,7 @@ priv fn mirror(options: Options, host: HostOptions, seed: u64) -> u8
     }
     let app = App.new(options.url, options.session, Ids.new(seed, wall_ms()))
     app.watch_only = options.watch_only
+    app.here = host.cwd.clone()
     let mux = caps.mux
     scope {
         let link = fork { run_link(targets, seed ^ 1, link_orders, inbox, waker) }

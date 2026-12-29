@@ -10,7 +10,8 @@ permissions:
   contents: read
 
 env:
-  # Blood changes between versions without staying compatible, so every build uses this one.
+  # Blood changes between versions without staying compatible, so every build uses this one. The
+  # checksums below belong to it: change them together, from the SHA256SUMS.txt of its release.
   BLOOD_VERSION: 0.0.26
 
 jobs:
@@ -22,11 +23,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: macos-arm64, runner: macos-15 }
-          - { platform: linux-x64, runner: ubuntu-24.04 }
-          - { platform: linux-arm64, runner: ubuntu-24.04-arm }
+          - platform: macos-arm64
+            runner: macos-15
+            blood: macos-arm64
+            sha256: d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            blood: linux-x86_64
+            sha256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            blood: linux-arm64
+            sha256: 5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Clang, which Blood builds with
         if: runner.os == 'Linux'
@@ -34,8 +44,12 @@ jobs:
 
       - name: Install Blood
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o blood.tar.gz "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-${{ matrix.blood }}.tar.gz"
+          echo "${{ matrix.sha256 }}  blood.tar.gz" | shasum -a 256 -c
+          mkdir blood
+          tar -xzf blood.tar.gz -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
 
       - name: Check
         run: blood check
@@ -52,7 +66,7 @@ jobs:
       - name: Pack
         run: tar -czf "dsh-mirror-blood-${{ matrix.platform }}.tar.gz" dsh-mirror-blood LICENSE README.md
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.platform }}
           path: dsh-mirror-blood-*.tar.gz
@@ -65,9 +79,9 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true
@@ -77,7 +91,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version=${GITHUB_REF_NAME#v}
-          grep -q "const VERSION: str = \"$version\"" main.blood || { echo "main.blood has another version"; exit 1; }
+          grep -q "const VERSION: str = \"$version\"" src/main.blood || { echo "src/main.blood has another version"; exit 1; }
           awk -v v="$version" '/^## /{on = index($0, "## " v) == 1; next} on' CHANGELOG.md > notes.md
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
           gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md

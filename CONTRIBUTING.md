@@ -20,6 +20,8 @@ The last one drives the built program in a terminal of its own and reads its scr
 
 ## Where things are
 
+The program is in `src/`, with its tests beside it in `*_tests.blood`.
+
 | File | What it holds |
 | --- | --- |
 | `main.blood` | Options, and the screen with its tasks beside it |
@@ -32,6 +34,7 @@ The last one drives the built program in a terminal of its own and reads its scr
 | `transcript.blood`, `markdown.blood`, `lines.blood` | Lay the transcript out as lines |
 | `screen.blood`, `sidebar.blood`, `states.blood`, `palette.blood` | Draw it |
 | `demo/host.py`, `demo/check.py` | A stand-in for DSH, and the checks that use it |
+| `docs/record.py`, `docs/render.py` | Make the pictures |
 
 `app.blood` leaves its orders in an outbox instead of carrying them out, so most behaviour can be tested without a terminal or a network. A new state of the connection goes into the table in `link_state.blood`, with its way out.
 
@@ -39,13 +42,12 @@ DSH may add events and fields at any time. Ignore the ones you don't know; they 
 
 ## Pictures
 
-The pictures in `docs/` are real screens of the demo:
+The pictures in the README are recordings of the real program with the demo host. After a visible change, make them again. It takes about 20 seconds and needs tmux:
 
 ```sh
-tmux new-session -d -s mirror -x 124 -y 36 "env COLORTERM=truecolor DSH_MIRROR_URL='…' ./dsh-mirror-blood"
-tmux capture-pane -e -p -N -t mirror | docs/render.py "DSH Mirror" > docs/preview.svg
+docs/record.py ./dsh-mirror-blood
 ```
 
 ## Releases
 
-Change `VERSION` in `main.blood`, describe the release in [CHANGELOG.md](CHANGELOG.md), and push a tag such as `v0.2.0`. CI builds, checks and publishes it.
+Change `VERSION` in `src/main.blood` and `version` in `package.blood`, describe the release in [CHANGELOG.md](CHANGELOG.md), and push a tag such as `v0.2.0`. CI builds, checks and publishes it.

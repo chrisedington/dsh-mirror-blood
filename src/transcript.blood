@@ -106,7 +106,7 @@ pub fn live_block_lines(live: Vec<LiveBlock>, width: u64, shown: Shown) -> Vec<L
             tool_line(mut out, block.name, block.text, .Pending, width)
         } else if !block.text.is_empty() && (shown.reasoning || block.kind != "reasoning") {
             out.push(Line {})
-            if block.kind == "reasoning" { push_reasoning(mut out, block.text, width) } else { push_markdown(mut out, block.text, width, Line {}) }
+            if block.kind == "reasoning" { push_reasoning(mut out, block.text, width) } else { push_markdown(mut out, close_open_marks(block.text), width, Line {}) }
         }
     }
     out

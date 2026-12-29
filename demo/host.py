@@ -38,6 +38,19 @@ defer rows.Close() // one row in memory at a time
 - [x] The output is identical, byte for byte
 - [ ] Memory on the full 2M rows is still being checked"""
 
+PROOF_THOUGHT = "The change is in, but I still owe the proof for all 2M rows. I will run the full export and watch its memory."
+PROOF = """It holds. All 2M rows take **41 seconds**, and memory never passes **38 MB**:
+
+```diff
+-rows := loadAll(ctx, query)        // 2.1 GB
++rows, err := db.QueryContext(ctx, query)
+```
+
+1. The checksum matches last night's file
+2. The runbook now says what to do when it's slow
+
+Nothing else calls `loadAll`, so I removed it."""
+
 
 def now():
     return int(time.time() * 1000)
@@ -63,9 +76,10 @@ class Session:
         return self.add("assistant/message", {"message": {"content": parts, "source": {"model": MODEL}}})
 
     def tool(self, name, arguments, result):
+        """The records of a call and of its result."""
         call = f"call-{len(self.records)}"
-        self.add("tool/call", {"callId": call, "name": name, "arguments": json.dumps(arguments)})
-        self.add("tool/result", {"message": {"toolCallId": call, "isError": False, "content": [{"type": "text", "text": result}]}})
+        yield self.add("tool/call", {"callId": call, "name": name, "arguments": json.dumps(arguments)})
+        yield self.add("tool/result", {"message": {"toolCallId": call, "isError": False, "content": [{"type": "text", "text": result}]}})
 
     def listed(self):
         origin = {"origin": "subagent", "parentSessionId": self.parent} if self.parent else {}
@@ -92,25 +106,32 @@ def demo_sessions(busy):
     main.add("turn/start", {"turn": 2})
     main.ask("The nightly export takes 6 minutes. Find out why and fix it.")
     main.say(("reasoning", "The query returns every row at once, so most of the time may go to memory. I will measure first."))
-    main.tool("read", {"path": "internal/export/writer.go"}, "package export")
-    main.tool("bash", {"command": "go test ./internal/export -bench . -benchmem"}, "BenchmarkExport-10   1   361204118 ns/op   2.1 GB/op")
+    list(main.tool("read", {"path": "internal/export/writer.go"}, "package export"))
+    list(main.tool("bash", {"command": "go test ./internal/export -bench . -benchmem"}, "BenchmarkExport-10   1   361204118 ns/op   2.1 GB/op"))
     main.say(("text", ANSWER))
     if not busy:
         main.add("turn/end", {"turn": 2, "reason": {"kind": "completed"}})
     sessions = [main, Session("profile-2", "Profile the CSV writer", 2 * MINUTE, parent="export-1", running=busy)]
-    for key, title, ago in [("billing-3", "Rename the billing tables", 47), ("flake-4", "Why does the login test flake?", 190),
-                            ("notes-5", "Draft the 2.4 release notes", 1_600), ("retry-6", "Explain the retry queue", 4_500)]:
-        sessions.append(Session(key, title, ago * MINUTE))
-    for session in sessions[1:]:
-        session.ask(session.values["title"])
-        session.say(("text", "Here is a **made-up** answer."))
+    for key, title, ago, answer in [
+        ("billing-3", "Rename the billing tables", 47, "Done, in **two migrations**, so that nothing has to stop."),
+        ("flake-4", "Why does the login test flake?", 190, "It reads the clock **twice**. When midnight falls in between, the two dates differ:\n\n"
+         "```python\ntoday = date.today()\nlogin(user)\nassert user.last_login == today  # not at 23:59:59\n```\n\nFreeze the clock in the fixture, and it can't happen."),
+        ("notes-5", "Draft the 2.4 release notes", 1_600, "Here is a draft with **three** highlights."),
+        ("retry-6", "Explain the retry queue", 4_500, "A job that fails waits, twice as long each time."),
+    ]:
+        session = Session(key, title, ago * MINUTE)
+        session.ask(title)
+        session.say(("text", answer))
+        sessions.append(session)
+    sessions[1].ask("Profile the CSV writer")
+    sessions[1].say(("text", "Most of its time goes to `strconv`."))
     return {session.key: session for session in sessions}
 
 
 class Host(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, busy=False, pause=0.12, port=0):
+    def __init__(self, busy=False, pause=0.05, port=0):
         super().__init__(("127.0.0.1", port), Handler)
         self.streams = set()
         self.sessions, self.pause, self.prompts, self.cancels = demo_sessions(busy), pause, [], []
@@ -133,26 +154,34 @@ class Host(ThreadingHTTPServer):
             except OSError:
                 session.watchers.remove(watcher)
 
-    def reply(self, session, text, request):
-        """Answers a prompt the way DSH does: as a stream, and then as a record."""
+    def stream(self, session, attempt, **parts):
+        """Sends an answer word by word, and then as a record, the way DSH does."""
         def frame(kind, **more):
-            self.send(session, {"type": "assistant-stream", "frame": {"type": kind, "attemptId": request, **more}})
+            self.send(session, {"type": "assistant-stream", "frame": {"type": kind, "attemptId": attempt, **more}})
 
-        def chunk(kind, block, **more):
-            frame("chunk", chunk={"type": kind, "index": block, **more})
+        frame("start", revision=1)
+        for block, (kind, text) in enumerate(parts.items()):
+            frame("chunk", chunk={"type": "block-start", "index": block, "blockType": kind})
+            for word in text.split(" "):
+                time.sleep(self.pause)
+                frame("chunk", chunk={"type": f"{kind}-delta", "index": block, "text": word + " "})
+        frame("end", outcome={"kind": "committed"})
+        self.send(session, session.say(*parts.items()))
 
-        thought, answer = "This is the demo, so I only repeat the prompt.", f"You said: {text}"
+    def reply(self, session, text, request):
         session.running, session.updated = True, now()
         self.send(session, session.add("turn/start", {"turn": 3}))
         self.send(session, session.ask(text, request))
-        frame("start", revision=1)
-        for block, (kind, words) in enumerate((("reasoning", thought), ("text", answer))):
-            chunk("block-start", block, blockType=kind)
-            for word in words.split(" "):
-                time.sleep(self.pause / 2)
-                chunk(f"{kind}-delta", block, text=word + " ")
-        frame("end", outcome={"kind": "committed"})
-        self.send(session, session.say(("reasoning", thought), ("text", answer)))
+        if "2M" in text:
+            self.stream(session, request, reasoning=PROOF_THOUGHT)
+            for record in session.tool("bash", {"command": "go test ./internal/export -run TwoMillionRows"}, "ok   ledger/internal/export   41.3s"):
+                self.send(session, record)
+                time.sleep(self.pause * 12)
+            session.values["todos"] = [{**todo, "status": "completed"} for todo in session.values["todos"]]
+            self.send(session, session.add("todo/write", {"todos": session.values["todos"]}))
+            self.stream(session, request + "-2", text=PROOF)
+        else:
+            self.stream(session, request, reasoning="This is the demo, so I only repeat the prompt.", text=f"You said: {text}")
         session.running, session.updated = False, now()
         self.send(session, session.add("turn/end", {"turn": 3, "reason": {"kind": "completed"}}))
 

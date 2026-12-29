@@ -176,7 +176,7 @@ def works_on_a_phone(program):
         mirror.press("flake")
         mirror.loses("Rename the billing tables")
         mirror.press("\r")
-        mirror.sees("Here is a made-up answer.")
+        mirror.sees("It reads the clock twice.")
         mirror.press(CTRL("b"), "export", "\r")
         mirror.sees("The output is identical")
         mirror.press(CTRL("o"))

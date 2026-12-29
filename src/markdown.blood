@@ -332,3 +332,40 @@ priv fn Painter.table(mut p: Painter, move table: Table) {
         }
     }
 }
+
+// ---- Unfinished text --------------------------------------------------------
+
+/// Text that is still being written, with an open `code` or **bold** closed. Otherwise its signs would
+/// show until the rest arrives.
+pub fn close_open_marks(source: str) -> str {
+    let fenced = false
+    let tail: u64 = 0
+    let at: u64 = 0
+    // Marks don't reach past a blank line, and mean nothing inside a code block.
+    for line in source.split("\n") {
+        let text = line.trim()
+        if text.starts_with("```") { fenced = !fenced }
+        at = std.num.min(at + line.len() + 1, source.len())
+        if text.is_empty() || text.starts_with("```") { tail = at }
+    }
+    if fenced { return source.clone() }
+    let code = false
+    let bold = false
+    let i = tail
+    while i < source.len() {
+        if source.byte(i) == '`' {
+            code = !code
+        } else if !code && source.byte(i) == '*' && i + 1 < source.len() && source.byte(i + 1) == '*' {
+            bold = !bold
+            i += 1
+        }
+        i += 1
+    }
+    if !code && !bold { return source.clone() }
+    let text = source.trim_end()
+    let mark = if code { "`" } else { "**" }
+    // A mark with nothing after it yet has nothing to show.
+    let out = if text.ends_with(mark) { text[0..text.len() - mark.len()].clone() } else { "$text$mark" }
+    if code && bold { out.push("**") }
+    out
+}

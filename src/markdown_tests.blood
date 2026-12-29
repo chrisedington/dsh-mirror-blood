@@ -77,3 +77,14 @@ test "Markdown can't bring control characters back" {
         for piece in line.pieces { assert !terminal.has_term_hazard(piece.text) }
     }
 }
+
+test "marks that are still open look closed" {
+    assert close_open_marks("All rows take **41") == "All rows take **41**"
+    assert close_open_marks("All rows take **41 ") == "All rows take **41**"
+    assert close_open_marks("All rows take **") == "All rows take "
+    assert close_open_marks("Run `go te") == "Run `go te`"
+    assert close_open_marks("Run `") == "Run "
+    assert close_open_marks("**Run `go") == "**Run `go`**"
+    // Text that is complete, code blocks and earlier paragraphs stay as they are.
+    for done in ["", "a **b** c `d`", "```\na ** b `c", "2 ** 3 is open\n\nbut this is new", "`a ** b`"] { assert close_open_marks(done) == done }
+}

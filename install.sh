@@ -12,6 +12,11 @@ fail() {
   exit 1
 }
 
+# GitHub's link to the latest release can fail for a moment after a new one, so try again.
+download() {
+  curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "$1" -o "$2" 2> /dev/null || fail "couldn't download $1. Please try again in a minute."
+}
+
 main() {
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) platform=macos-arm64 ;;
@@ -27,8 +32,8 @@ main() {
 
   work=$(mktemp -d)
   trap 'rm -rf "$work"' EXIT
-  curl -fsSL "$from/$file" -o "$work/$file" || fail "couldn't download $from/$file"
-  curl -fsSL "$from/SHA256SUMS" -o "$work/SHA256SUMS" || fail "couldn't download the checksums"
+  download "$from/$file" "$work/$file"
+  download "$from/SHA256SUMS" "$work/SHA256SUMS"
   cd "$work"
   grep " $file\$" SHA256SUMS > sum || fail "the checksums don't list $file"
   if command -v sha256sum > /dev/null; then sha256sum -c sum; else shasum -a 256 -c sum; fi > /dev/null || fail "$file is damaged"

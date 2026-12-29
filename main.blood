@@ -1,37 +1,52 @@
-/// `dsh-mirror-blood`: follows a DeepSeek Harness session in the terminal and sends prompts to it.
+/// `dsh-mirror-blood`: follows DeepSeek Harness sessions in the terminal and sends prompts to them.
 namespace dsh_mirror
 
-const VERSION: str = "0.1.0"
-const USAGE: str = "Usage: dsh-mirror-blood --url URL [--session ID]
+const VERSION: str = "0.2.0"
+const USAGE: str = "Usage: dsh-mirror-blood [options]
 
-Follows a DeepSeek Harness session in this terminal and sends your prompts to it.
-DSH stays the only agent: this program runs no model and writes no files.
+Follows your DeepSeek Harness sessions in this terminal and sends prompts to them.
+It starts DSH for you in this folder, and stops it when you quit. Your sessions are kept.
 
-  -u, --url URL       The line that `dsh web` prints, with ?token=… in it
-                      (or set DSH_MIRROR_URL, which other users can't see in `ps`)
+  -u, --url URL       Follow a DSH that is already running: the address that
+                      `dsh web` prints, with ?token=… in it. DSH_MIRROR_URL does
+                      the same, and other users can't see that one in `ps`.
+  -p, --port PORT     The port for the DSH it starts; 0 takes any that is free
   -s, --session ID    Open this session, by its ID or the start of it
+  -r, --read-only     Only watch: no prompts, and no stopping a turn
   -h, --help          Show this help
   -V, --version       Show the version
+
+F1 shows the keys.
 "
 
-/// How long quitting waits for a prompt that is still on its way to DSH.
+/// Quitting waits this long for a prompt that is still on its way to DSH.
 const QUIT_GRACE_NS: u64 = 1_000_000_000
+/// And this long for DSH itself to stop. Past that, its supervisor finishes the job alone.
+const HOST_GRACE_NS: u64 = 11_000_000_000
 
 /// The command line can't be used.
 @derive(Eq, Show)
 struct BadUsage { why: str }
 
 @derive(Eq, Show)
+struct Options {
+    /// "" starts a DSH.
+    url: str = ""
+    port: str = ""
+    session: str = ""
+    watch_only: bool = false
+}
+
+@derive(Eq, Show)
 enum Command {
     Help
     Version
-    Open { url: str, session: str }
+    Run(Options)
 }
 
 /// Reads the arguments. `env_url` fills in for a missing `--url`.
 fn read_command(args: Vec<str>, env_url: str) -> Command fails { BadUsage } {
-    let url = env_url.clone()
-    let session = ""
+    let options = Options { url: env_url.trim().clone() }
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i].clone()
@@ -39,17 +54,35 @@ fn read_command(args: Vec<str>, env_url: str) -> Command fails { BadUsage } {
         match arg {
             "-h" | "--help" => return .Help
             "-V" | "--version" => return .Version
-            "-u" | "--url" | "-s" | "--session" => {
+            "-r" | "--read-only" => { options.watch_only = true }
+            "-u" | "--url" | "-s" | "--session" | "-p" | "--port" => {
                 let .Some(value) = args.get_cloned(i) else { fail BadUsage { why: "$arg needs a value" } }
                 i += 1
-                if arg == "-u" || arg == "--url" { url = value } else { session = value }
+                match arg {
+                    "-u" | "--url" => { options.url = value }
+                    "-s" | "--session" => { options.session = value }
+                    _ => {
+                        if !is_port(value) { fail BadUsage { why: "--port takes a number from 0 to 65535" } }
+                        options.port = value
+                    }
+                }
             }
             // The argument isn't repeated: it may be a URL with a token that lost its `--url`.
             _ => fail BadUsage { why: "argument $i isn't one this program knows; see --help" }
         }
     }
-    if url.trim().is_empty() { fail BadUsage { why: "no DSH URL; run `npx @deepseek-ai/dsh web` and pass the line it prints with --url" } }
-    .Open { url, session }
+    .Run(options)
+}
+
+priv fn is_port(text: str) -> bool {
+    if text.is_empty() || text.len() > 5 { return false }
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let digit = text.byte(i)
+        if digit < '0' || digit > '9' { return false }
+        n = n * 10 + (digit - '0').to_u64()
+    }
+    n <= 65_535
 }
 
 priv fn say_error(why: str) needs { std.sys.Stdio } {
@@ -58,7 +91,7 @@ priv fn say_error(why: str) needs { std.sys.Stdio } {
 
 pub fn main() -> u8 {
     provide {
-        std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks
+        std.sys.Host, std.sys.FsSys, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks
         terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
         http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })
     } {
@@ -68,27 +101,35 @@ pub fn main() -> u8 {
         match command {
             .Help => { std.sys.Stdio.write_out(USAGE) ?? (); 0 }
             .Version => { std.sys.Stdio.write_out("$VERSION\n") ?? (); 0 }
-            .Open { url, session } => {
-                let target = Target.parse(url) catch { BadTarget { why } => { say_error(why); return 2 } }
+            .Run(options) => {
+                if !options.url.is_empty() {
+                    let _ = Target.parse(options.url) catch { BadTarget { why } => { say_error(why); return 2 } }
+                }
                 if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
                     say_error("this needs a terminal")
                     return 2
                 }
-                let seed = std.rand.below(std.u64.MAX) catch { _ => { say_error("the system has no random numbers"); return 1 } }
-                mirror(target, session, seed)
+                let seed = std.rand.below(std.u64.MAX) catch { std.os.Errno { .. } => { say_error("the system has no random numbers"); return 1 } }
+                let cwd = std.sys.cwd() catch { std.sys.IoError { .. } => { say_error("this folder can't be read"); return 1 } }
+                mirror(options, HostOptions { home: std.sys.home_dir() ?? cwd.clone(), cwd, port: options.port.clone() }, seed)
             }
         }
     }
 }
 
-/// Runs the screen here and the two network tasks beside it.
-priv fn mirror(target: Target, session: str, seed: u64) -> u8
+/// Runs the screen here, and beside it the two network tasks and, if need be, DSH.
+priv fn mirror(options: Options, host: HostOptions, seed: u64) -> u8
     needs {
         http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env
+        std.sys.Process, std.sys.Stdio
         std.os.Libc, std.os.ExitCleanup, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys
     } {
-    let config = tui.RunConfig { title: "DSH Mirror" }
-    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let caps = terminal.caps_from_env()
+    // The ticks move the spinners. A frame that is like the one before it sends nothing.
+    let config = tui.RunConfig { title: "DSH Mirror", tick_ms: 90 }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    rt.set_ground_follow(false)
+    rt.set_theme(palette(caps.color))
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<Msg>(256)
@@ -97,16 +138,31 @@ priv fn mirror(target: Target, session: str, seed: u64) -> u8
     defer std.sync.Channel.release(link_orders)
     let call_orders = std.sync.Channel.unbounded<Order>()
     defer std.sync.Channel.release(call_orders)
+    // Both network tasks wait for the address here.
+    let targets = std.sync.Channel.new<Target>(2)
+    defer std.sync.Channel.release(targets)
+    let stop_host = std.sync.Channel.new<u8>(1)
+    defer std.sync.Channel.release(stop_host)
     let waker = wake.waker()
-    let app = App.new(target.base, session, Ids.new(seed, wall_ms()))
+    let own_host = options.url.is_empty()
+    if !own_host {
+        for _ in 0..2 {
+            let target = Target.parse(options.url) catch { BadTarget { .. } => break }
+            let _ = targets.try_send(target)
+        }
+    }
+    let app = App.new(options.url, options.session, Ids.new(seed, wall_ms()))
+    app.watch_only = options.watch_only
+    let mux = caps.mux
     scope {
-        let link = fork { run_link(target, seed ^ 1, link_orders, inbox, waker) }
-        let calls = fork { run_calls(target, seed ^ 2, call_orders, inbox, waker) }
+        let link = fork { run_link(targets, seed ^ 1, link_orders, inbox, waker) }
+        let calls = fork { run_calls(targets, seed ^ 2, call_orders, inbox, waker) }
+        let hosting = fork { if own_host { run_host(host, stop_host, targets, inbox, waker) } }
         let status = tui.run(
             mut rt, mut app, config, wake, inbox,
-            { mut a, mut v => draw(mut a, mut v) },
-            { mut a, move msg => post(mut a, a.receive(move msg), link_orders, call_orders) },
-            { mut a, ev, bytes => post(mut a, a.handle(ev, bytes), link_orders, call_orders) },
+            { mut a, mut v => { a.tick(wall_ms()); let _ = post(mut a, .None, mux, link_orders, call_orders); draw(mut a, mut v) } },
+            { mut a, move msg => post(mut a, a.receive(move msg), mux, link_orders, call_orders) },
+            { mut a, ev, bytes => post(mut a, a.handle(ev, bytes), mux, link_orders, call_orders) },
         )
         // The closed channels tell the tasks to end, once they have carried out the orders they have.
         std.sync.Channel.close(inbox)
@@ -114,21 +170,36 @@ priv fn mirror(target: Target, session: str, seed: u64) -> u8
         std.sync.Channel.close(call_orders)
         // A host that hangs would hold them up until their request times out. The terminal is already
         // restored, so leave without them.
-        let give_up = std.sys.Clock.now() + QUIT_GRACE_NS
-        while !(std.tasks.Task.is_finished(link) && std.tasks.Task.is_finished(calls)) {
-            if std.sys.Clock.now() >= give_up { std.os.exit(if status == 0 { 0 } else { 1 }) }
+        let code: u8 = if status == 0 { 0 } else { 1 }
+        let sent_by = std.sys.Clock.now() + QUIT_GRACE_NS
+        while !(std.tasks.Task.is_finished(link) && std.tasks.Task.is_finished(calls)) && std.sys.Clock.now() < sent_by {
             std.sys.Clock.sleep(std.time.millis(10))
         }
+        std.sync.Channel.close(targets)
+        std.sync.Channel.close(stop_host)
+        if own_host && !std.tasks.Task.is_finished(hosting) { std.sys.Stdio.eprintln("Stopping DSH. Your sessions are kept.") }
+        let stopped_by = std.sys.Clock.now() + HOST_GRACE_NS
+        while !std.tasks.Task.is_finished(hosting) && std.sys.Clock.now() < stopped_by { std.sys.Clock.sleep(std.time.millis(10)) }
+        if !(std.tasks.Task.is_finished(link) && std.tasks.Task.is_finished(calls) && std.tasks.Task.is_finished(hosting)) { std.os.exit(code) }
         std.tasks.Task.join_ok(move link)
         std.tasks.Task.join_ok(move calls)
-        if status == 0 { 0 } else { 1 }
+        std.tasks.Task.join_ok(move hosting)
+        code
     }
 }
 
-/// Hands the app's orders to the task that carries them out.
-priv fn post(mut a: App, action: tui.Action, link_orders: std.sync.Channel<Order>, call_orders: std.sync.Channel<Order>) -> tui.Action {
+/// Hands the app's orders to whoever carries them out.
+priv fn post(mut a: App, action: tui.Action, mux: terminal.Mux, link_orders: std.sync.Channel<Order>, call_orders: std.sync.Channel<Order>) -> tui.Action
+    needs { std.sys.Stdio } {
     for order in std.mem.replace(mut a.outbox, []) {
-        let _ = if order is .Follow { .. } { link_orders.try_send(order.clone()) } else { call_orders.try_send(order.clone()) }
+        match order {
+            .Follow { .. } => { let _ = link_orders.try_send(order.clone()) }
+            .CopyAddress { url } => {
+                let out = std.bytes.Bytes.new()
+                if terminal.write_clipboard_target(mut out, .Clipboard, url, mux) { std.sys.Stdio.write_out(out) ?? () }
+            }
+            _ => { let _ = call_orders.try_send(order.clone()) }
+        }
     }
     action
 }

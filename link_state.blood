@@ -1,21 +1,28 @@
 /// The life of the connection to DSH, as one table.
 namespace dsh_mirror
 
-/// Every state has a way out: `Connecting` and `Live` end in a failure, `Waiting` ends when its delay
-/// is over, and the two final states end the program or wait for the person to quit.
+/// Every state has a way out: `Starting` ends when DSH prints its address or exits, `Connecting` and
+/// `Live` end in a failure, and `Waiting` ends when its delay is over. `Refused` and `Failed` tell the
+/// person what to do, and wait for them to quit.
 @derive(Copy, Eq, Show)
 pub enum LinkState {
+    /// This program is starting DSH and doesn't have its address yet.
+    Starting
     Connecting
     Live
     /// Lost the host. Another try follows after `retry_delay_ms`.
     Waiting
     /// DSH refused the token. Trying again can't help: a restarted host prints a new URL.
     Refused
+    /// The DSH that this program started didn't start, or stopped by itself.
+    Failed
     Closed
 }
 
 @derive(Copy, Eq, Show)
 pub enum LinkEvent {
+    HostReady
+    HostFailed
     Opened
     Lost
     RetryDue
@@ -28,7 +35,10 @@ pub fn LinkState.next(state: LinkState, event: LinkEvent) -> LinkState {
     match (state, event) {
         (.Closed, _) => .Closed,
         (_, .Quit) => .Closed,
+        (.Failed, _) => .Failed,
+        (_, .HostFailed) => .Failed,
         (.Refused, _) => .Refused,
+        (.Starting, .HostReady) => .Connecting,
         (.Connecting, .Opened) => .Live,
         (.Connecting, .Lost) => .Waiting,
         (.Connecting, .TokenRefused) => .Refused,

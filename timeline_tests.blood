@@ -1,5 +1,11 @@
 namespace dsh_mirror
 
+/// One page of older messages, which overlaps the snapshot.
+const OLDER: str = r#"{"hasMore":false,"records":[
+{"type":"event","event":{"type":"user/message","seq":0,"data":{"source":{"kind":"user"},"content":[{"type":"text","text":"The very first"}]}}},
+{"type":"event","event":{"type":"user/message","seq":3,"data":{"source":{"kind":"user","rpcId":"p0"},"content":[{"type":"text","text":"Check it"}]}}}
+]}"#
+
 const SNAPSHOT: str = r#"{"type":"snapshot","header":{"id":"s","cwd":"/work"},"hasMore":true,"projections":{"values":{"title":"Release","modelSelection":{"lastUsed":{"model":"flash"}}}},"records":[
 {"type":"event","event":{"type":"turn/start","seq":1,"data":{}}},
 {"type":"event","event":{"type":"user/message","seq":2,"data":{"source":{"kind":"runtime-context"},"content":[{"type":"text","text":"hidden"}]}}},
@@ -8,7 +14,7 @@ const SNAPSHOT: str = r#"{"type":"snapshot","header":{"id":"s","cwd":"/work"},"h
 {"type":"event","event":{"type":"tool/call","seq":5,"data":{"callId":"c1","name":"read","arguments":"{\"path\":\"a\"}"}}}
 ]}"#
 
-priv fn event(seq: u64, kind: str, data: str) -> str {
+fn event(seq: u64, kind: str, data: str) -> str {
     let out = r#"{"type":"event","event":{"type":""#
     out.push(kind)
     out.push(r#"","seq":"#)
@@ -116,4 +122,27 @@ test "Timeline.apply survives nonsense" {
         t.apply(frame)
     }
     assert t.items.len() == 3 && t.version >= before
+}
+
+test "Timeline.prepend adds each older message once" {
+    let t = loaded()
+    assert t.first_seq == 1
+    let before = t.items.len()
+    t.prepend(OLDER)
+    assert t.items.len() == before + 1 && t.items[0].text == "The very first"
+    assert t.first_seq == 0 && !t.has_more
+    // An empty page is the end, even if it says there is more. Asking again would never stop.
+    t.has_more = true
+    t.prepend(r#"{"hasMore":true,"records":[]}"#)
+    assert !t.has_more
+}
+
+test "Timeline keeps todos and the goal up to date" {
+    let t = loaded()
+    t.apply(event(20, "todo/write", r#"{"todos":[{"content":"A","status":"completed"},{"content":"B"},{"status":"pending"}]}"#))
+    assert t.todos == [Todo { text: "A", state: .Done }, Todo { text: "B", state: .Open }]
+    t.apply(event(21, "goal/change", r#"{"goal":{"objective":"Ship"}}"#))
+    assert t.goal == "Ship"
+    t.apply(event(22, "goal/change", r#"{"goal":null}"#))
+    assert t.goal.is_empty()
 }

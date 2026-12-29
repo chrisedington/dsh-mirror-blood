@@ -2,8 +2,14 @@
 /// `outbox`, so a test can run it without a terminal or a network.
 namespace dsh_mirror
 
+/// How often the session list is read again.
+const LIST_EVERY_MS: u64 = 3_000
+
 pub struct App {
+    /// DSH's address without the token, to show.
     pub base: str
+    /// DSH's address with the token. It is a secret, and only leaves when the person copies it.
+    priv address: str
     pub link: LinkState
     /// Why the link is down.
     pub why: str
@@ -15,18 +21,30 @@ pub struct App {
     pub timeline: Timeline
     pub input: tui.TextInputState
     pub shown: Shown
-    /// The sidebar has the keyboard, and `cursor` is on one of its rows.
+    /// How the next prompt goes in while a turn is running.
+    pub mode: PromptMode
+    /// Prompts and cancelling are off for every session.
+    pub watch_only: bool
+    /// The session list has the keyboard, and `cursor` is on one of its rows.
     pub browsing: bool
     pub cursor: u64
+    pub filter: str
     pub help: bool
     /// One line for the footer. The next key clears it.
     pub notice: str
     pub outbox: Vec<Order>
+    pub reading_older: bool
     /// Lines between the bottom of the transcript and the bottom of the screen.
     pub scroll: u64
     /// How far one page is. The screen sets it.
     pub page: u64
     pub lines: Vec<Line>
+    /// Now, in milliseconds since 1970. `tick` sets it.
+    pub now: u64
+    /// A list is on its way. One that a person asked for says so when it fails.
+    priv listing: bool
+    priv asked: bool
+    priv listed_at: u64
     priv cookie: str
     /// A session asked for on the command line. It opens once the list is in.
     priv wanted: str
@@ -34,12 +52,16 @@ pub struct App {
     priv quit_armed: bool
     priv laid: (u64, u64, Shown)
     priv live_lines: u64
+    /// Older messages came in at the top, so the bottom hasn't moved.
+    priv grew_up: bool
 }
 
-pub fn App.new(base: str, wanted: str, move ids: Ids) -> App {
-    App {
-        base: base.clone()
-        link: .Connecting
+/// `address` is "" while this program still has to start DSH.
+pub fn App.new(address: str, wanted: str, move ids: Ids) -> App {
+    let a = App {
+        base: ""
+        address: ""
+        link: .Starting
         why: ""
         sessions: []
         listed: false
@@ -47,21 +69,39 @@ pub fn App.new(base: str, wanted: str, move ids: Ids) -> App {
         timeline: Timeline.new()
         input: tui.TextInputState.multiline()
         shown: Shown {}
+        mode: .Queue
+        watch_only: false
         browsing: false
         cursor: 0
+        filter: ""
         help: false
         notice: ""
         outbox: []
+        reading_older: false
         scroll: 0
         page: 10
         lines: []
+        now: 0
+        listing: false
+        asked: false
+        listed_at: 0
         cookie: ""
         wanted: wanted.clone()
         ids
         quit_armed: false
         laid: (std.u64.MAX, 0, Shown {})
         live_lines: 0
+        grew_up: false
     }
+    if !address.is_empty() { a.set_address(address) }
+    a
+}
+
+priv fn App.set_address(mut a: App, url: str) {
+    let target = Target.parse(url) catch { BadTarget { .. } => return }
+    a.address = url.clone()
+    a.base = target.base
+    a.link = a.link.next(.HostReady)
 }
 
 /// The open session's entry in the list.
@@ -71,6 +111,7 @@ pub fn App.current(a: App) -> Option<Session> {
 
 /// Subagents can be watched but not prompted.
 pub fn App.read_only(a: App) -> bool {
+    if a.watch_only { return true }
     match a.current() { .Some(s) => !s.parent.is_empty(), .None => false }
 }
 
@@ -81,23 +122,62 @@ pub fn session_name(s: Session) -> str {
     if s.parent.is_empty() { "Session $short" } else { "Subagent $short" }
 }
 
+/// The rows of the session list, as positions in `sessions`. Subagents stand under the session that is
+/// open, and nowhere else, because a busy session can have dozens. A filter searches all of them.
+pub fn App.rows(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let needle = std.text.lower(a.filter.trim())
+    if !needle.is_empty() {
+        for i in 0..a.sessions.len() {
+            let s = a.sessions[i]
+            if std.text.lower("${session_name(s)} ${s.cwd} ${s.id}").contains(needle) { out.push(i) }
+        }
+        return out
+    }
+    let family = match a.current() {
+        .Some(s) => if s.parent.is_empty() { s.id } else { s.parent }
+        .None => ""
+    }
+    for i in 0..a.sessions.len() {
+        if !a.sessions[i].parent.is_empty() { continue }
+        out.push(i)
+        if a.sessions[i].id != family { continue }
+        for k in 0..a.sessions.len() { if a.sessions[k].parent == family { out.push(k) } }
+    }
+    out
+}
+
 // ---- Messages --------------------------------------------------------------
 
 pub fn App.receive(mut a: App, move msg: Msg) -> tui.Action {
     match move msg {
+        .Address { url } => a.set_address(url)
+        .HostFailed { why } => {
+            a.link = a.link.next(.HostFailed)
+            a.why = why
+            a.cookie = ""
+        }
         .Link { state, why, cookie } => {
+            // Nothing the link says matters once its host is gone.
+            if a.link is .Failed { return .None }
             a.link = state
             a.why = why
             a.cookie = cookie
+            a.reading_older = false
+            a.listing = false
             if state is .Live {
                 a.refresh()
                 a.follow()
             }
         }
         .Sessions(list) => {
+            // The order changes as sessions do their work. The cursor stays on its session.
+            let rows = a.rows()
+            let on = if a.cursor < rows.len() { a.sessions[rows[a.cursor]].id.clone() } else { "" }
             a.sessions = list
             a.listed = true
-            a.cursor = std.num.min(a.cursor, std.num.max(a.sessions.len(), 1) - 1)
+            a.list_done()
+            a.point_at(on)
             if a.open.is_empty() { a.open_first() }
         }
         .Frame { session, json } => {
@@ -106,6 +186,19 @@ pub fn App.receive(mut a: App, move msg: Msg) -> tui.Action {
             a.timeline.apply(json)
             // A finished turn often has a new title.
             if was_running && !a.timeline.running { a.refresh() }
+        }
+        .Older { session, page, why } => {
+            if session != a.open { return .None }
+            a.reading_older = false
+            if why.is_empty() {
+                let before = a.timeline.items.len()
+                a.timeline.prepend(page)
+                a.grew_up = true
+                // The view stays where it is, so say that something happened out of sight.
+                if a.timeline.items.len() > before { a.notice = "Loaded older messages. PgUp goes to them." }
+            } else {
+                a.notice = "Couldn't load older messages: ${one_line(why)}"
+            }
         }
         .StreamClosed { session, why } => {
             if session != a.open { return .None }
@@ -117,25 +210,60 @@ pub fn App.receive(mut a: App, move msg: Msg) -> tui.Action {
                 if a.input.is_empty() { a.input.set_text(text) }
             }
         }
+        .ListFailed { why } => {
+            if a.asked || !a.listed { a.notice = "Couldn't list the sessions: ${one_line(why)}" }
+            a.list_done()
+        }
         .Problem(why) => { a.notice = one_line(why) }
-        .OpenSession(id) => { a.open_session(id) }
+        .OpenSession(id) => a.open_session(id)
     }
     .Redraw
 }
 
 priv fn App.refresh(mut a: App) {
-    if a.link is .Live { a.outbox.push(.List { cookie: a.cookie.clone() }) }
+    if !(a.link is .Live) { return }
+    a.listing = true
+    a.outbox.push(.List { cookie: a.cookie.clone() })
+}
+
+priv fn App.list_done(mut a: App) {
+    a.listing = false
+    a.asked = false
+    a.listed_at = a.now
+}
+
+/// Call this often. It reads the session list again when that is due.
+pub fn App.tick(mut a: App, now: u64) {
+    a.now = now
+    if !a.listing && now >= a.listed_at + LIST_EVERY_MS { a.refresh() }
+}
+
+/// Puts the cursor on a session, or on the nearest row if that one is gone.
+priv fn App.point_at(mut a: App, id: str) {
+    let rows = a.rows()
+    a.cursor = std.num.min(a.cursor, rows.len().saturating_sub(1))
+    for i in 0..rows.len() { if a.sessions[rows[i]].id == id { a.cursor = i } }
+}
+
+priv fn App.open_parent(a: App) -> str {
+    match a.current() { .Some(s) => s.parent, .None => "" }
 }
 
 /// Asks for the open session's stream, from a fresh snapshot.
 priv fn App.follow(mut a: App) {
     if !(a.link is .Live) || a.open.is_empty() { return }
-    let parent = match a.current() { .Some(s) => s.parent, .None => "" }
-    a.outbox.push(.Follow { session: a.open.clone(), parent })
+    a.outbox.push(.Follow { session: a.open.clone(), parent: a.open_parent() })
+}
+
+priv fn App.read_older(mut a: App) {
+    if !(a.link is .Live) || !a.timeline.loaded || !a.timeline.has_more || a.reading_older { return }
+    a.reading_older = true
+    a.outbox.push(.Older { cookie: a.cookie.clone(), session: a.open.clone(), parent: a.open_parent(), before: a.timeline.first_seq })
 }
 
 /// The session from the command line, or else the newest one that a person started.
 priv fn App.open_first(mut a: App) {
+    if a.sessions.is_empty() { return }
     if !a.wanted.is_empty() {
         for s in a.sessions {
             if s.id == a.wanted || s.id.starts_with(a.wanted) {
@@ -148,7 +276,7 @@ priv fn App.open_first(mut a: App) {
     }
     let pick = ""
     for s in a.sessions {
-        if s.parent.is_empty() && (pick.is_empty() && !s.blank) { pick = s.id.clone() }
+        if s.parent.is_empty() && pick.is_empty() && !s.blank { pick = s.id.clone() }
     }
     if pick.is_empty() {
         if a.sessions.get_view(0) is .Some(s) { pick = s.id.clone() }
@@ -158,9 +286,7 @@ priv fn App.open_first(mut a: App) {
 
 priv fn App.open_session(mut a: App, id: str) {
     a.browsing = false
-    for i in 0..a.sessions.len() {
-        if a.sessions[i].id == id { a.cursor = i }
-    }
+    a.filter = ""
     if a.open == id { return }
     a.open = id.clone()
     a.timeline = Timeline.new()
@@ -169,6 +295,7 @@ priv fn App.open_session(mut a: App, id: str) {
     a.lines = []
     a.live_lines = 0
     a.scroll = 0
+    a.reading_older = false
     a.follow()
 }
 
@@ -182,17 +309,29 @@ priv fn is_plain(ev: terminal.Event, code: u32) -> bool {
     tui.matches_chord(tui.chord(code, 0), ev)
 }
 
+/// Older messages load by themselves when someone gets to the top.
+priv fn App.scroll_up(mut a: App, lines: u64) {
+    a.scroll += lines
+    if a.scroll + a.page + 2 >= a.lines.len() { a.read_older() }
+}
+
 /// `bytes` is where a paste keeps its text.
 pub fn App.handle(mut a: App, ev: terminal.Event, bytes: [u8]) -> tui.Action {
     match ev {
         .Mouse { kind, .. } => {
-            if kind == terminal.MOUSE_SCROLL_UP { a.scroll += 3; return .Redraw }
+            if kind == terminal.MOUSE_SCROLL_UP { a.scroll_up(3); return .Redraw }
             if kind == terminal.MOUSE_SCROLL_DOWN { a.scroll = a.scroll.saturating_sub(3); return .Redraw }
             return .None
         }
         .Paste { span } => {
             let from = span.off.to_u64()
-            let _ = a.input.paste(std.text.from_utf8_lossy(bytes[from..from + span.len.to_u64()]))
+            let text = std.text.from_utf8_lossy(bytes[from..from + span.len.to_u64()])
+            if a.browsing {
+                a.filter.push(one_line(text))
+                a.cursor = 0
+            } else {
+                let _ = a.input.paste(text)
+            }
             return .Redraw
         }
         .Key { kind, .. } => {
@@ -208,29 +347,78 @@ pub fn App.handle(mut a: App, ev: terminal.Event, bytes: [u8]) -> tui.Action {
         return .Redraw
     }
     if is_plain(ev, terminal.KEY_F1) { a.help = true; return .Redraw }
-    if is_ctrl(ev, 'b') || is_plain(ev, terminal.KEY_TAB) { a.browsing = !a.browsing; return .Redraw }
-    if is_ctrl(ev, 'r') { a.refresh(); a.follow(); return .Redraw }
+    if is_ctrl(ev, 'b') || is_plain(ev, terminal.KEY_TAB) { a.browse(!a.browsing); return .Redraw }
+    if is_ctrl(ev, 'r') { a.asked = true; a.refresh(); a.follow(); return .Redraw }
+    if is_ctrl(ev, 'o') {
+        if a.timeline.loaded && !a.timeline.has_more { a.notice = "This is the whole session" }
+        a.read_older()
+        return .Redraw
+    }
     if is_ctrl(ev, 't') { a.shown = Shown { reasoning: !a.shown.reasoning, ..a.shown }; return .Redraw }
     if is_ctrl(ev, 'e') { a.shown = Shown { tools: !a.shown.tools, ..a.shown }; return .Redraw }
     if is_ctrl(ev, 'g') { a.scroll = 0; return .Redraw }
-    if is_plain(ev, terminal.KEY_PAGE_UP) { a.scroll += a.page; return .Redraw }
+    if is_ctrl(ev, 's') { a.switch_mode(); return .Redraw }
+    if is_ctrl(ev, 'l') { a.copy_address(); return .Redraw }
+    if is_plain(ev, terminal.KEY_PAGE_UP) { a.scroll_up(a.page); return .Redraw }
     if is_plain(ev, terminal.KEY_PAGE_DOWN) { a.scroll = a.scroll.saturating_sub(a.page); return .Redraw }
-    if a.browsing { return a.browse(ev) }
+    if a.browsing { return a.browse_key(ev) }
     if ev is .Key { code, mods, kind, .. } {
         if a.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Submit { a.submit() }
     }
     .Redraw
 }
 
-priv fn App.browse(mut a: App, ev: terminal.Event) -> tui.Action {
-    if is_plain(ev, terminal.KEY_ESCAPE) { a.browsing = false }
-    if is_plain(ev, terminal.KEY_UP) { a.cursor = a.cursor.saturating_sub(1) }
-    if is_plain(ev, terminal.KEY_DOWN) && a.cursor + 1 < a.sessions.len() { a.cursor += 1 }
+priv fn App.browse(mut a: App, on: bool) {
+    a.browsing = on
+    a.filter = ""
+    a.cursor = 0
+    a.point_at(a.open.clone())
+}
+
+priv fn App.browse_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let rows = a.rows()
+    if is_plain(ev, terminal.KEY_ESCAPE) {
+        if a.filter.is_empty() { a.browsing = false } else { a.browse(true) }
+        return .Redraw
+    }
+    if is_plain(ev, terminal.KEY_UP) { a.cursor = a.cursor.saturating_sub(1); return .Redraw }
+    if is_plain(ev, terminal.KEY_DOWN) {
+        if a.cursor + 1 < rows.len() { a.cursor += 1 }
+        return .Redraw
+    }
     if is_plain(ev, terminal.KEY_ENTER) {
-        let id = match a.sessions.get_view(a.cursor) { .Some(s) => s.id.clone(), .None => "" }
-        if !id.is_empty() { a.open_session(id) }
+        if a.cursor < rows.len() {
+            let id = a.sessions[rows[a.cursor]].id.clone()
+            a.open_session(id)
+        }
+        return .Redraw
+    }
+    if is_plain(ev, terminal.KEY_BACKSPACE) {
+        let end = a.filter.len().saturating_sub(1)
+        while !a.filter.is_char_boundary(end) { end -= 1 }
+        a.filter = a.filter[0..end].clone()
+        a.cursor = 0
+        return .Redraw
+    }
+    if ev is .Key { code, mods, .. } {
+        let printable = code >= 32 && code != 127 && code < 0xE000 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
+        if printable && !terminal.is_term_hazard(code) {
+            a.filter.push(std.text.from_scalar(code))
+            a.cursor = 0
+        }
     }
     .Redraw
+}
+
+priv fn App.switch_mode(mut a: App) {
+    a.mode = if a.mode is .Queue { .Steer } else { .Queue }
+    a.notice = if a.mode is .Queue { "Prompts now wait for the running turn to end" } else { "Prompts now steer the running turn" }
+}
+
+priv fn App.copy_address(mut a: App) {
+    if a.address.is_empty() { return }
+    a.outbox.push(.CopyAddress { url: a.address.clone() })
+    a.notice = "Copied DSH's address. It holds the token, so paste it only into your own browser."
 }
 
 /// Ctrl+C stops the turn that is running. With nothing to stop, two in a row quit.
@@ -241,7 +429,7 @@ priv fn App.interrupt(mut a: App) -> tui.Action {
         a.outbox.push(.Cancel { cookie: a.cookie.clone(), session: a.open.clone() })
         a.notice = "Asked DSH to stop the turn. Press Ctrl+C again to quit."
     } else {
-        a.notice = "Press Ctrl+C again to quit. DSH keeps running."
+        a.notice = "Press Ctrl+C again to quit"
     }
     .Redraw
 }
@@ -251,10 +439,13 @@ priv fn App.submit(mut a: App) {
     if text.trim().is_empty() { return }
     if !(a.link is .Live) { a.notice = "Not connected to DSH yet, so nothing was sent"; return }
     if a.open.is_empty() { a.notice = "Open a session first"; return }
+    if a.watch_only { a.notice = "This mirror only watches. Start it without --read-only to send prompts."; return }
     if a.read_only() { a.notice = "This is a subagent's session. You can watch it, but not prompt it."; return }
     let request = a.ids.next()
     a.timeline.add_prompt(request, text)
-    a.outbox.push(.Prompt { cookie: a.cookie.clone(), session: a.open.clone(), request, mode: .Queue, text })
+    // There is nothing to steer between turns.
+    let mode: PromptMode = if a.timeline.running { a.mode } else { .Queue }
+    a.outbox.push(.Prompt { cookie: a.cookie.clone(), session: a.open.clone(), request, mode, text })
     a.input.clear()
     a.scroll = 0
 }
@@ -265,16 +456,10 @@ priv fn App.submit(mut a: App) {
 /// up, new lines at the bottom don't move what they see.
 pub fn App.lay_out(mut a: App, width: u64, height: u64) {
     let before = a.lines.len()
-    let want = (a.timeline.version, width, a.shown)
     let same_width = a.laid.1 == width
-    if a.laid.0 != want.0 || a.laid.1 != want.1 || a.laid.2 != want.2 {
-        a.lines = []
-        if a.timeline.has_more {
-            a.lines.push(Line { text: ui.tokens.fit("Earlier messages are only in DSH.", width, .Right), tone: .Quiet })
-            a.lines.push(Line {})
-        }
-        for line in move item_block(a.timeline.items, width, a.shown) { a.lines.push(line) }
-        a.laid = want
+    if a.laid.0 != a.timeline.version || !same_width || a.laid.2 != a.shown {
+        a.lines = item_block(a.timeline.items, width, a.shown)
+        a.laid = (a.timeline.version, width, a.shown)
     } else {
         a.lines.truncate(before - a.live_lines)
     }
@@ -282,7 +467,8 @@ pub fn App.lay_out(mut a: App, width: u64, height: u64) {
     a.live_lines = live.len()
     for line in move live { a.lines.push(line) }
     let total = a.lines.len()
-    if a.scroll > 0 && same_width && total > before { a.scroll += total - before }
+    if a.scroll > 0 && same_width && total > before && !a.grew_up { a.scroll += total - before }
+    a.grew_up = false
     a.scroll = std.num.min(a.scroll, total.saturating_sub(height))
     a.page = std.num.max(height, 3) - 2
 }

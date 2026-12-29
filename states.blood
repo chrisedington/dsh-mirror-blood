@@ -1,0 +1,97 @@
+/// The screens without a transcript. Each says what is going on and what to do next.
+namespace dsh_mirror
+
+/// "DSH", standing on its own reflection.
+const WORDMARK: [str; 3] = [
+    "█▀▀▄ █▀▀▀ █  █",
+    "█  █ ▀▀▀█ █▀▀█",
+    "▀▀▀  ▀▀▀▀ ▀  ▀",
+]
+const REFLECTION: [str; 3] = [
+    "▄▄▄  ▄▄▄▄ ▄  ▄",
+    "█  █ ▄▄▄█ █▄▄█",
+    "█▄▄▀ █▄▄▄ █  █",
+]
+
+@derive(Eq, Show)
+pub struct State {
+    pub title: str
+    pub text: str
+    /// Keys worth knowing here, and what they do.
+    pub keys: Vec<(str, str)> = []
+    /// Something is under way.
+    pub busy: bool = false
+}
+
+/// What to show in place of a transcript, or `None` when there is one.
+pub fn empty_state(a: App) -> Option<State> {
+    if a.timeline.loaded {
+        if !a.timeline.items.is_empty() || !a.timeline.live.is_empty() { return .None }
+        if a.read_only() { return .Some(State { title: "Nothing here yet", text: "This session hasn't said anything. New messages appear here as they come in." }) }
+        return .Some(State {
+            title: "A fresh session"
+            text: "Type a prompt below and press Enter. DSH does the work, and you watch it here."
+            keys: [("Ctrl+B", "other sessions"), ("F1", "all keys")]
+        })
+    }
+    match a.link {
+        .Starting => .Some(State { title: "Starting DSH", text: "The first start downloads it, which can take a minute.", busy: true })
+        .Connecting => .Some(State { title: "Connecting to DSH", text: a.base.clone(), busy: true })
+        .Waiting => .Some(State { title: "DSH isn't reachable", text: "${a.why}. Trying again.", busy: true })
+        .Refused => .Some(State {
+            title: "DSH refused the token"
+            text: "A DSH that restarted prints a new address. Quit, then start again with that one."
+            keys: [("Ctrl+C", "twice to quit")]
+        })
+        .Failed => .Some(State { title: "DSH isn't running", text: a.why.clone(), keys: [("Ctrl+C", "twice to quit")] })
+        .Closed => .Some(State { title: "Disconnected", text: "" })
+        .Live => {
+            if !a.open.is_empty() { return .Some(State { title: "Opening the session", text: a.timeline.title.clone(), busy: true }) }
+            if !a.listed { return .Some(State { title: "Loading your sessions", text: a.base.clone(), busy: true }) }
+            .Some(State {
+                title: "No sessions yet"
+                text: "Start your first chat in DSH's browser page. It shows up here at once."
+                keys: [("Ctrl+L", "copy DSH's address, to open in a browser"), ("Ctrl+R", "look again")]
+            })
+        }
+    }
+}
+
+pub fn spinner(now_ns: u64) -> str { tui.kit.spinner_glyph(now_ns / 90_000_000) }
+
+pub fn draw_state(state: State, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let th = v.theme()
+    let beat = spinner(v.now())
+    let text_width = std.num.min(width.saturating_sub(4), 62)
+    v.col(width: .Fill, height: .Fill, align: .Center, justify: .Center) { mut v =>
+        if height >= 16 {
+            for row in WORDMARK { v.text(row, foreground: th.accent.foreground, bold: true) }
+            for i in 0..REFLECTION.len {
+                let depth: u8 = if i == 0 { 150 } else if i == 1 { 190 } else { 225 }
+                v.text(REFLECTION[i], foreground: ui.tokens.PackedColor.tint(th.accent.foreground, th.base, depth))
+            }
+            v.text("")
+        }
+        v.row(gap: 1) { mut v =>
+            if state.busy { v.text(beat, foreground: th.accent.foreground) }
+            v.text(state.title, foreground: th.title.foreground, bold: true)
+        }
+        v.text("")
+        for paragraph in clean(state.text, true).split("\n") {
+            let flow = Flow.new()
+            flow.push(paragraph, Look { tone: .Quiet })
+            for pieces in move flow.wrap(text_width) {
+                v.rich { mut v => for piece in pieces { v.span(piece.text, look_style(th, piece.look)) } }
+            }
+        }
+        if !state.keys.is_empty() {
+            v.text("")
+            for (key, what) in state.keys {
+                v.rich { mut v =>
+                    v.span(key, tui.Style { foreground: th.accent.foreground, bold: true })
+                    v.span("  $what", tui.Style { foreground: th.quiet.foreground })
+                }
+            }
+        }
+    }
+}

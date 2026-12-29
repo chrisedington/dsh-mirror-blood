@@ -9,16 +9,26 @@ pub enum Order {
     List { cookie: str }
     Prompt { cookie: str, session: str, request: str, mode: PromptMode, text: str }
     Cancel { cookie: str, session: str }
+    Older { cookie: str, session: str, parent: str, before: u64 }
+    /// Puts DSH's address on the clipboard. The screen does this one itself.
+    CopyAddress { url: str }
 }
 
 /// What the tasks tell the screen, and what a click on the screen means.
 pub enum Msg {
     Link { state: LinkState, why: str, cookie: str }
     Sessions(Vec<Session>)
+    /// The list couldn't be read.
+    ListFailed { why: str }
     Frame { session: str, json: str }
     /// DSH ended the stream of `session`.
     StreamClosed { session: str, why: str }
     PromptRefused { request: str, why: str }
+    /// A page of older messages, or why there is none.
+    Older { session: str, page: str, why: str }
+    /// The DSH that this program started is up.
+    Address { url: str }
+    HostFailed { why: str }
     Problem(str)
     OpenSession(str)
 }
@@ -80,7 +90,7 @@ priv fn call(target: Target, cookie: str, method: str, rpc_id: str, body: str) -
     reply_value(text, rpc_id)?
 }
 
-priv fn tell(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
+pub fn tell(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
     // A closed inbox means the screen is gone, and then nobody needs the message.
     let _ = inbox.send(move msg)
     let _ = waker.wake()
@@ -89,8 +99,9 @@ priv fn tell(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg)
 // ---- Unary calls -----------------------------------------------------------
 
 /// Runs until `orders` is closed.
-pub fn run_calls(target: Target, seed: u64, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+pub fn run_calls(targets: std.sync.Channel<Target>, seed: u64, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { http.Client, std.sys.Clock, terminal.TermWakeSys } {
+    let target = targets.recv() catch { std.sync.ChannelClosed => return }
     let ids = Ids.new(seed, wall_ms())
     loop {
         let order = orders.recv() catch { std.sync.ChannelClosed => break }
@@ -118,7 +129,16 @@ pub fn run_calls(target: Target, seed: u64, orders: std.sync.Channel<Order>, inb
                 }
                 if !why.is_empty() { tell(inbox, waker, .Problem("Couldn't cancel: $why")) }
             }
-            .Follow { .. } => ()
+            .Older { cookie, session, parent, before } => {
+                let id = ids.next()
+                let why = ""
+                let page = try { call(target, cookie, "session/events", id, older_body(id, session, parent, before))? } catch {
+                    Refusal { message, .. } => { why = message; "" }
+                    BadReply { why: reason } => { why = reason; "" }
+                }
+                tell(inbox, waker, .Older { session, page, why })
+            }
+            .Follow { .. } | .CopyAddress { .. } => ()
         }
     }
 }
@@ -128,8 +148,8 @@ priv fn list_sessions(target: Target, mut ids: Ids, cookie: str, inbox: std.sync
     needs { http.Client, terminal.TermWakeSys } {
     let id = ids.next()
     let sessions = try { read_sessions(call(target, cookie, "session/list", id, list_body(id))?)? } catch {
-        Refusal { message, .. } => { tell(inbox, waker, .Problem("Couldn't list the sessions: $message")); return }
-        BadReply { why } => { tell(inbox, waker, .Problem("Couldn't list the sessions: $why")); return }
+        Refusal { message, .. } => { tell(inbox, waker, .ListFailed { why: message }); return }
+        BadReply { why } => { tell(inbox, waker, .ListFailed { why }); return }
     }
     tell(inbox, waker, .Sessions(sessions.clone()))
     let found: u64 = 0
@@ -140,8 +160,8 @@ priv fn list_sessions(target: Target, mut ids: Ids, cookie: str, inbox: std.sync
         let title = try {
             read_title(call(target, cookie, "session/projections", id, projections_body(id, sessions[i].id))?)
         } catch {
-            Refusal { .. } => ""
-            BadReply { .. } => ""
+            Refusal { .. } => continue
+            BadReply { .. } => continue
         }
         if !title.is_empty() {
             sessions[i].title = title
@@ -154,10 +174,12 @@ priv fn list_sessions(target: Target, mut ids: Ids, cookie: str, inbox: std.sync
 // ---- The live stream -------------------------------------------------------
 
 /// Keeps the connection up, and tries again after every loss, until `orders` is closed.
-pub fn run_link(target: Target, seed: u64, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+pub fn run_link(targets: std.sync.Channel<Target>, seed: u64, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys } {
+    let target = targets.recv() catch { std.sync.ChannelClosed => return }
     let ids = Ids.new(seed, wall_ms())
     let state: LinkState = .Connecting
+    tell(inbox, waker, .Link { state, why: "", cookie: "" })
     let failures: u64 = 0
     while !(state is .Closed) {
         match state {
@@ -189,7 +211,8 @@ pub fn run_link(target: Target, seed: u64, orders: std.sync.Channel<Order>, inbo
             }
             // Nothing more to try. Wait for the person to quit.
             .Refused => { state = state.next(wait_until(orders, std.u64.MAX)) }
-            .Live | .Closed => break
+            // `Live` ends inside `Connecting`, and the rest is for whoever started DSH.
+            .Starting | .Live | .Failed | .Closed => break
         }
     }
 }

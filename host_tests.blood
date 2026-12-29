@@ -1,0 +1,26 @@
+namespace dsh_mirror
+
+test "read_address finds the line that DSH prints" {
+    assert read_address("dsh web: http://127.0.0.1:3080/?token=abc") == .Some("http://127.0.0.1:3080/?token=abc")
+    assert read_address("dsh web: http://127.0.0.1:3080/") is .None
+    assert read_address("see http://127.0.0.1:3080/?token=abc") is .None
+}
+
+test "redact takes out every token" {
+    assert redact("a http://h/?token=secret&x=1 b token=other") == "a http://h/?token=…&x=1 b token=…"
+    assert redact("nothing here") == "nothing here"
+}
+
+test "explain_exit says what to do" {
+    assert explain_exit(["Error: listen EADDRINUSE: address already in use 127.0.0.1:3080"], "exit code 1").contains("--port 0")
+    assert explain_exit(["sh: npx: command not found"], "exit code 127").contains("nodejs.org")
+    assert explain_exit(["npm warn x", "Error: bad config", "    at y"], "exit code 1").contains("Error: bad config")
+    assert explain_exit([], "signal 9").contains("signal 9")
+}
+
+test "host_command keeps npx out of the project" {
+    let cmd = host_command(HostOptions { cwd: "/w/my project", home: "/home/me", port: "0" })
+    assert cmd.cwd == "/home/me"
+    let args = cmd.args.clone()
+    assert args[args.len() - 5] == "/w/my project" && args[args.len() - 1] == "0"
+}

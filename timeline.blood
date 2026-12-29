@@ -43,12 +43,23 @@ pub struct LiveBlock {
     pub text: str
 }
 
+@derive(Copy, Eq, Show)
+pub enum TodoState { Open, Active, Done }
+
+@derive(Eq, Show)
+pub struct Todo { pub text: str, pub state: TodoState }
+
 pub struct Timeline {
     pub items: Vec<Item>
     pub live: Vec<LiveBlock>
     pub title: str
     pub model: str
     pub cwd: str
+    pub todos: Vec<Todo>
+    pub goal: str
+    /// Tokens in the model's context, and how many fit. Both are 0 when DSH hasn't said.
+    pub context_used: u64
+    pub context_size: u64
     pub running: bool
     /// The first snapshot has arrived.
     pub loaded: bool
@@ -57,6 +68,8 @@ pub struct Timeline {
     /// Goes up with every change, so that a view knows when to lay out again.
     pub version: u64
     priv attempt: str
+    /// The oldest record here. Older messages are asked for from this point.
+    pub first_seq: u64
     priv seen: Set<u64>
     priv confirmed: Set<str>
 }
@@ -68,11 +81,16 @@ pub fn Timeline.new() -> Timeline {
         title: ""
         model: ""
         cwd: ""
+        todos: []
+        goal: ""
+        context_used: 0
+        context_size: 0
         running: false
         loaded: false
         has_more: false
         version: 0
         attempt: ""
+        first_seq: std.u64.MAX
         seen: Set.new()
         confirmed: Set.new()
     }
@@ -159,6 +177,7 @@ priv fn Timeline.load(mut t: Timeline, root: std.json.DocNode) {
     t.items = []
     t.live = []
     t.attempt = ""
+    t.first_seq = std.u64.MAX
     t.seen = Set.new()
     t.confirmed = Set.new()
     t.running = false
@@ -171,6 +190,13 @@ priv fn Timeline.load(mut t: Timeline, root: std.json.DocNode) {
             if !title.is_empty() { t.title = title }
             if values.get("modelSelection") is .Some(selection) {
                 if selection.get("lastUsed") is .Some(used) { t.model = json_text(used, "model") }
+            }
+            if values.get("todos") is .Some(todos) { t.todos = read_todos(todos) }
+            if values.get("goal") is .Some(goal) { t.goal = read_goal(goal) }
+            if values.get("contextPressure") is .Some(pressure) {
+                let projected = json_count(pressure, "projectedTokens")
+                t.context_used = if projected > 0 { projected } else { json_count(pressure, "pressureTokens") }
+                t.context_size = json_count(pressure, "contextWindow")
             }
         }
     }
@@ -189,6 +215,7 @@ priv fn Timeline.load(mut t: Timeline, root: std.json.DocNode) {
 priv fn Timeline.record(mut t: Timeline, event: std.json.DocNode) {
     let seq = json_count(event, "seq")
     if !t.seen.insert(seq) { return }
+    t.first_seq = std.num.min(t.first_seq, seq)
     let .Some(data) = event.get("data") else { return }
     match json_text(event, "type") {
         "turn/start" => { t.running = true }
@@ -204,12 +231,62 @@ priv fn Timeline.record(mut t: Timeline, event: std.json.DocNode) {
             let title = json_text(data, "title")
             if !title.is_empty() { t.title = title }
         }
+        "todo/write" => {
+            if data.get("todos") is .Some(todos) { t.todos = read_todos(todos) }
+        }
+        "goal/change" => { t.goal = read_goal(data) }
         "command/done" => {
             let text = json_text(data, "text")
             if !text.is_empty() { t.items.push(Item { kind: .Info, id: "", title: "Command", text, detail: "" }) }
         }
         _ => ()
     }
+}
+
+priv fn read_todos(list: std.json.DocNode) -> Vec<Todo> {
+    let out: Vec<Todo> = []
+    let at = list.elems()
+    while at.next(list) is .Some(todo) {
+        let text = json_text(todo, "content")
+        if text.is_empty() { continue }
+        let state: TodoState = match json_text(todo, "status") {
+            "completed" => .Done
+            "in_progress" => .Active
+            _ => .Open
+        }
+        out.push(Todo { text, state })
+    }
+    out
+}
+
+/// What the goal is, or "" once there is none.
+priv fn read_goal(data: std.json.DocNode) -> str {
+    match data.get("goal") {
+        .Some(goal) => json_text(goal, "objective")
+        .None => json_text(data, "objective")
+    }
+}
+
+/// Puts a page of older messages above the first one. `page` is the value of `session/events`.
+pub fn Timeline.prepend(mut t: Timeline, page: str) {
+    let doc = std.json.Doc.parse(page) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    let old = Timeline.new()
+    if root.get("records") is .Some(records) {
+        let at = records.elems()
+        while at.next(records) is .Some(entry) {
+            if entry.get("event") is .Some(event) {
+                if t.seen.insert(json_count(event, "seq")) { old.record(event) }
+            }
+        }
+    }
+    // An empty page is the end, whatever else it says.
+    t.has_more = json_flag(root, "hasMore") && old.first_seq != std.u64.MAX
+    t.first_seq = std.num.min(t.first_seq, old.first_seq)
+    let items = old.items
+    for item in t.items { items.push(item.clone()) }
+    t.items = items
+    t.version += 1
 }
 
 priv fn Timeline.end_turn(mut t: Timeline, data: std.json.DocNode) {

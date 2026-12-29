@@ -1,0 +1,188 @@
+namespace dsh_mirror
+
+priv fn session(id: str, title: str, parent: str) -> Session {
+    Session { id: id.clone(), title: title.clone(), cwd: "/w", parent: parent.clone(), updated_at: 1, running: false, blank: false }
+}
+
+priv fn key(code: u32, mods: u8) -> terminal.Event {
+    terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }
+}
+
+priv fn press(mut a: App, code: u32, mods: u8) -> tui.Action {
+    a.handle(key(code, mods), b"")
+}
+
+priv fn type_text(mut a: App, text: str) {
+    for i in 0..text.len() { let _ = press(mut a, text.byte(i).to_u32(), 0) }
+}
+
+/// The orders so far, which are then forgotten.
+priv fn orders(mut a: App) -> Vec<Order> {
+    std.mem.replace(mut a.outbox, [])
+}
+
+/// Connected, with a parent session, its subagent and an older session.
+priv fn connected(wanted: str) -> App {
+    let a = App.new("http://h/", wanted, Ids.new(7, 1_000))
+    let _ = a.receive(.Link { state: .Live, why: "", cookie: "c=1" })
+    let _ = a.receive(.Sessions([session("kid", "Kid", "main"), session("main", "Main", ""), session("other", "", "")]))
+    a
+}
+
+priv fn opened() -> App {
+    let a = connected("")
+    let _ = a.receive(.Frame { session: "main", json: SNAPSHOT })
+    let _ = orders(mut a)
+    a
+}
+
+priv fn screen(mut a: App, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<Msg>(cols, rows)
+    app.draw { mut v => draw(mut a, mut v) }
+    app.text()
+}
+
+test "App lists the sessions once connected and opens the newest one that isn't a subagent" {
+    let a = connected("")
+    assert a.open == "main"
+    assert orders(mut a) == [.List { cookie: "c=1" }, .Follow { session: "main", parent: "" }]
+}
+
+test "App opens the session asked for, by the start of its ID" {
+    assert connected("oth").open == "other"
+    let missing = connected("nope")
+    assert missing.open == "main" && missing.notice.contains("nope")
+}
+
+test "App sends a typed prompt and shows it at once" {
+    let a = opened()
+    type_text(mut a, "Go on")
+    let _ = press(mut a, terminal.KEY_ENTER, 0)
+    assert a.input.is_empty()
+    let sent = orders(mut a)
+    assert sent.len() == 1
+    assert sent[0] is .Prompt { session: "main", text: "Go on", mode: .Queue, .. }
+    assert a.timeline.items[3].text == "Go on" && a.timeline.items[3].progress is .Pending
+    let request = a.timeline.items[3].id.clone()
+    let _ = a.receive(.PromptRefused { request, why: "No credit" })
+    assert a.timeline.items.len() == 3 && a.input.text() == "Go on" && a.notice.contains("No credit")
+}
+
+test "App sends nothing while offline or to a subagent, and keeps the text" {
+    let a = opened()
+    type_text(mut a, "hello")
+    let _ = a.receive(.Link { state: .Waiting, why: "DSH isn't answering", cookie: "" })
+    let _ = press(mut a, terminal.KEY_ENTER, 0)
+    assert orders(mut a).is_empty() && a.input.text() == "hello" && !a.notice.is_empty()
+
+    let kid = connected("kid")
+    let _ = orders(mut kid)
+    type_text(mut kid, "hello")
+    let _ = press(mut kid, terminal.KEY_ENTER, 0)
+    assert orders(mut kid).is_empty() && kid.notice.contains("subagent")
+}
+
+test "App follows the open session again after a reconnect" {
+    let a = opened()
+    let _ = a.receive(.Link { state: .Waiting, why: "x", cookie: "" })
+    let _ = a.receive(.Link { state: .Live, why: "", cookie: "c=2" })
+    assert orders(mut a) == [.List { cookie: "c=2" }, .Follow { session: "main", parent: "" }]
+}
+
+test "Ctrl+C stops a running turn first, and quits the second time" {
+    let a = opened()
+    assert a.timeline.running
+    assert press(mut a, 'c', terminal.MOD_CTRL) is .Redraw
+    assert orders(mut a) == [.Cancel { cookie: "c=1", session: "main" }]
+    assert press(mut a, 'c', terminal.MOD_CTRL) is .Quit
+    let b = opened()
+    let _ = press(mut b, 'c', terminal.MOD_CTRL)
+    let _ = press(mut b, 'x', 0)
+    assert press(mut b, 'c', terminal.MOD_CTRL) is .Redraw
+}
+
+test "App ignores frames of a session that is no longer open" {
+    let a = opened()
+    let _ = press(mut a, 'b', terminal.MOD_CTRL)
+    let _ = press(mut a, terminal.KEY_DOWN, 0)
+    let _ = press(mut a, terminal.KEY_ENTER, 0)
+    assert a.open == "other" && !a.browsing
+    assert a.receive(.Frame { session: "main", json: SNAPSHOT }) is .None
+    assert !a.timeline.loaded
+}
+
+test "scrolling up holds its place while new lines arrive" {
+    let a = opened()
+    a.lay_out(40, 4)
+    a.scroll = 2
+    let top = a.lines[a.lines.len() - 2 - 1].clone()
+    a.timeline.add_prompt("p9", "one\ntwo")
+    a.lay_out(40, 4)
+    assert a.lines[a.lines.len() - a.scroll - 1] == top
+    a.scroll = 9_999
+    a.lay_out(40, 4)
+    assert a.scroll == a.lines.len() - 4
+}
+
+test "the screen shows the session, wide and narrow" {
+    let a = opened()
+    let wide = screen(mut a, 120, 30)
+    for part in ["DSH Mirror", "Release", "● working", "Sessions", "Kid", "Check it", "Think", "Here", "read  a", "Earlier messages"] {
+        assert wide.contains(part)
+    }
+    assert wide.contains("▌ Check it")
+    let narrow = screen(mut a, 60, 20)
+    assert narrow.contains("Check it") && !narrow.contains("Kid")
+    a.browsing = true
+    assert screen(mut a, 60, 20).contains("Kid")
+    // Too small to be useful, but it must not crash.
+    for size in [1u16, 5, 12] { let _ = screen(mut a, size, size) }
+}
+
+test "every state without a transcript explains itself" {
+    let a = App.new("http://h/", "", Ids.new(7, 1_000))
+    assert screen(mut a, 100, 24).contains("Connecting to DSH")
+    let _ = a.receive(.Link { state: .Waiting, why: "DSH isn't answering", cookie: "" })
+    assert screen(mut a, 100, 24).contains("Trying again")
+    let _ = a.receive(.Link { state: .Refused, why: "x", cookie: "" })
+    assert screen(mut a, 100, 24).contains("DSH refused the token")
+    let _ = a.receive(.Link { state: .Live, why: "", cookie: "c=1" })
+    assert screen(mut a, 100, 24).contains("Loading your sessions")
+    let _ = a.receive(.Sessions([]))
+    assert screen(mut a, 100, 24).contains("No sessions yet")
+    let _ = a.receive(.Sessions([session("s", "New", "")]))
+    let _ = a.receive(.Link { state: .Live, why: "", cookie: "c=1" })
+    assert screen(mut a, 100, 24).contains("Opening the session")
+}
+
+test "text from a session can't send escape sequences to the terminal" {
+    let evil = "a\u{1b}]0;owned\u{7}b\u{9b}2Jc"
+    assert !terminal.has_term_hazard(one_line(evil))
+    for line in item_block([Item { kind: .Answer, id: "", title: "", text: "$evil\nnext", detail: evil.clone() }], 40, Shown {}) {
+        assert !terminal.has_term_hazard(line.text)
+    }
+    let named = session("s", evil, "")
+    assert !terminal.has_term_hazard(session_name(named))
+}
+
+test "marks take the same room" {
+    assert padded_mark("") == "  " && padded_mark("▌") == "▌ " && padded_mark(" │") == " │"
+}
+
+test "wrapped lines fit the width" {
+    let text = "A long paragraph with 日本語の長い文章 and averyveryverylongwordthatdoesnotfitonasingleline at all."
+    for line in item_block([Item { kind: .Answer, id: "", title: "", text, detail: "" }], 24, Shown {}) {
+        assert ui.tokens.str_width_with(line.text, .Unicode) <= 22
+    }
+}
+
+test "read_command needs a URL and never repeats an argument that may hold a token" {
+    assert read_command(["--url", "u", "-s", "x"], "")? == .Open { url: "u", session: "x" }
+    assert read_command([], "env")? == .Open { url: "env", session: "" }
+    assert read_command(["-V"], "")? == .Version
+    let wrong: Vec<Vec<str>> = [["http://h/?token=secret"], ["--url"], []]
+    for args in wrong {
+        let why = try { let _ = read_command(args, "")?; "" } catch { BadUsage { why } => why }
+        assert !why.is_empty() && !why.contains("secret")
+    }
+}

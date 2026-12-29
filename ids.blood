@@ -1,0 +1,25 @@
+/// Names for calls, streams and prompts.
+namespace dsh_mirror
+
+/// Makes UUIDs from one seed, so that only the start of the program can run out of randomness.
+/// DSH needs them to be unique, not secret.
+pub struct Ids {
+    priv rng: std.rand.Rng
+    priv ms: u64
+}
+
+pub fn Ids.new(seed: u64, ms: u64) -> Ids {
+    Ids { rng: std.rand.seeded(seed), ms: ms & 0xffff_ffff_ffff }
+}
+
+pub fn Ids.next(mut ids: Ids) -> str {
+    let a = ids.rng.next() & 0xfff
+    let b = ids.rng.next() & std.uuid.LOW_BITS
+    std.Uuid.v7_from(ids.ms, a, b).text()
+}
+
+/// Milliseconds since 1970.
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { 0 } else { ns.to_u64() / 1_000_000 }
+}

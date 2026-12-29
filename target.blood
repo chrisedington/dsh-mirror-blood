@@ -1,0 +1,59 @@
+/// Where a DSH host lives, taken from the URL that `dsh web` prints.
+namespace dsh_mirror
+
+/// The URL can't be used. `why` never repeats the URL, because the URL carries the launch token.
+@derive(Eq, Show)
+pub struct BadTarget { why: str }
+
+/// One DSH host. `token` is kept apart from `base`, so `base` is safe to show.
+pub struct Target {
+    /// Ends with `/`, without a query.
+    pub base: str
+    priv token: str
+}
+
+/// Reads the URL that `dsh web` prints, token included.
+pub fn Target.parse(url: str) -> Target fails { BadTarget } {
+    let clean = url.trim()
+    if clean.is_empty() { fail BadTarget { why: "no DSH URL was given" } }
+    if !clean.starts_with("http://") && !clean.starts_with("https://") {
+        fail BadTarget { why: "the DSH URL must start with http:// or https://" }
+    }
+    for i in 0..clean.len() {
+        if clean.byte(i) <= ' ' || clean.byte(i) == 0x7f {
+            fail BadTarget { why: "the DSH URL has a space or control character in it" }
+        }
+    }
+    let end = clean.find("#") ?? clean.len()
+    let split = clean[0..end].find("?") ?? end
+    let token = ""
+    if split < end {
+        let query = clean[split + 1..end].clone()
+        for pair in query.split("&") {
+            if pair.starts_with("token=") { token = pair.strip_prefix("token=") ?? "" }
+        }
+    }
+    if token.is_empty() {
+        fail BadTarget { why: "the DSH URL has no token; copy the whole line that `dsh web` printed" }
+    }
+    let base = clean[0..split].clone()
+    if !base.ends_with("/") { base.push("/") }
+    if base == "http:///" || base == "https:///" { fail BadTarget { why: "the DSH URL has no host" } }
+    Target { base, token }
+}
+
+/// The token exchange URL. Never log it or put it in an error.
+pub fn Target.connect_url(t: Target) -> str {
+    "${t.base}connect?token=${t.token}&interactions=answer"
+}
+
+/// The URL of one API method, such as `session/list`.
+pub fn Target.api_url(t: Target, method: str) -> str {
+    "${t.base}api/$method"
+}
+
+/// The WebSocket that carries every stream.
+pub fn Target.mux_url(t: Target) -> str {
+    let rest = t.base.strip_prefix("http") ?? ""
+    "ws${rest}api/remote.mux"
+}

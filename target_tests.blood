@@ -1,0 +1,27 @@
+namespace dsh_mirror
+
+priv fn why(url: str) -> str {
+    try { let _ = Target.parse(url)?; "" } catch { BadTarget { why } => why }
+}
+
+test "Target.parse splits the token from the address" {
+    let t = Target.parse(" http://127.0.0.1:3080/?token=abc123&x=1#top\n")?
+    assert t.base == "http://127.0.0.1:3080/"
+    assert t.connect_url() == "http://127.0.0.1:3080/connect?token=abc123&interactions=answer"
+    assert t.api_url("session/list") == "http://127.0.0.1:3080/api/session/list"
+    assert t.mux_url() == "ws://127.0.0.1:3080/api/remote.mux"
+}
+
+test "Target.parse keeps a path prefix and uses wss for https" {
+    let t = Target.parse("https://example.com/dsh?token=t")?
+    assert t.base == "https://example.com/dsh/"
+    assert t.mux_url() == "wss://example.com/dsh/api/remote.mux"
+}
+
+test "Target.parse explains a bad URL without repeating it" {
+    for url in ["", "127.0.0.1:3080/?token=secret", "http://h/", "http://h/?token=", "http://h/?token=secret\u{1b}[2J", "http:///?token=secret"] {
+        let message = why(url)
+        assert !message.is_empty()
+        assert !message.contains("secret")
+    }
+}

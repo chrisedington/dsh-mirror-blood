@@ -1,0 +1,13 @@
+namespace dsh_mirror
+
+test "Ids.next gives different, valid UUIDs" {
+    let ids = Ids.new(1, 1_800_000_000_000)
+    let other = Ids.new(2, 1_800_000_000_000)
+    let seen: Set<str> = Set.new()
+    for _ in 0..200 {
+        for id in [ids.next(), other.next()] {
+            assert std.Uuid.parse(id)?.version() == 7
+            assert seen.insert(id.clone())
+        }
+    }
+}

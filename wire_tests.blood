@@ -1,0 +1,54 @@
+namespace dsh_mirror
+
+test "prompt_body escapes the text and names the mode" {
+    let body = prompt_body("r1", "s1", "q1", .Steer, "say \"hi\"\nplease")
+    assert body == r#"{"type":"client-request","rpcId":"r1","method":"session/prompt","payload":{"args":{"request":{"requestId":"q1","sessionId":"s1","mode":"steer","content":[{"type":"text","text":"say \"hi\"\nplease"}]}}}}"#
+}
+
+test "list_body uses DSH's own name for the empty argument" {
+    assert list_body("r1") == r#"{"type":"client-request","rpcId":"r1","method":"session/list","payload":{"args":{"_request":{}}}}"#
+}
+
+test "follow_message never asks DSH to activate the session" {
+    let text = follow_message("st", "s1", "")
+    assert text.contains(r#""address":{"kind":"session","sessionId":"s1"}"#)
+    assert text.contains(r#""assistantStream":true"#)
+    assert !text.contains("activate")
+    let child = follow_message("st", "c1", "s1")
+    assert child.contains(r#""address":{"kind":"subagent","parentSessionId":"s1","childSessionId":"c1","mode":"unknown"}"#)
+}
+
+test "read_title finds the title or gives nothing" {
+    assert read_title(r#"{"asOfSeq":1,"values":{"title":"Fix it"}}"#) == "Fix it"
+    assert read_title("null") == ""
+}
+
+test "reply_value tells a success, a refusal and nonsense apart" {
+    assert reply_value(r#"{"type":"server-response","rpcId":"r","result":{"ok":true,"value":{"accepted":true}}}"#, "r")? == r#"{"accepted":true}"#
+    let refused = try {
+        reply_value(r#"{"type":"server-response","rpcId":"r","result":{"ok":false,"error":{"code":"c","message":"m"}}}"#, "r")?
+    } catch {
+        Refusal { code, message } => "$code/$message"
+        BadReply { why } => why
+    }
+    assert refused == "c/m"
+    for body in ["", "[]", "{}", r#"{"type":"server-response","rpcId":"other","result":{"ok":true}}"#, r#"{"type":"server-response","rpcId":"r"}"#] {
+        let bad = try { let _ = reply_value(body, "r")?; false } catch { BadReply { .. } => true, Refusal { .. } => false }
+        assert bad
+    }
+}
+
+test "read_sessions sorts by time and skips entries without an ID" {
+    let list = read_sessions(r#"{"items":[{"sessionId":"a","updatedAt":1,"running":false},{"updatedAt":9},{"sessionId":"b","updatedAt":2,"running":true,"cwd":"/w","projections":{"values":{"title":"Bee"}}}]}"#)?
+    assert list.len() == 2
+    assert list[0].id == "b" && list[0].title == "Bee" && list[0].running && list[0].cwd == "/w"
+    assert list[1].id == "a" && list[1].title == ""
+}
+
+test "read_stream_message ignores what it doesn't know" {
+    assert read_stream_message(r#"{"type":"item","streamId":"s","value":{"type":"event"}}"#) == .Item { id: "s", value: r#"{"type":"event"}"# }
+    assert read_stream_message(r#"{"type":"end","streamId":"s"}"#) == .End { id: "s" }
+    assert read_stream_message(r#"{"type":"error","streamId":"s","error":{"code":"c","message":"m"}}"#) == .Error { id: "s", code: "c", message: "m" }
+    assert read_stream_message(r#"{"type":"hello"}"#) == .Other
+    assert read_stream_message("not json") == .Other
+}

@@ -1,0 +1,248 @@
+/// The JSON that DSH's web host speaks: unary calls over HTTP and streams over one WebSocket.
+namespace dsh_mirror
+
+/// DSH answered, and said no.
+@derive(Eq, Show)
+pub struct Refusal { code: str, message: str }
+
+/// DSH answered with something this program can't read.
+@derive(Eq, Show)
+pub struct BadReply { why: str }
+
+/// One entry of `session/list`.
+@derive(Eq, Show)
+pub struct Session {
+    pub id: str
+    pub title: str
+    pub cwd: str
+    /// The session that started this one, if this is a subagent. DSH doesn't let people prompt those.
+    pub parent: str
+    pub updated_at: u64
+    pub running: bool
+    pub blank: bool
+}
+
+/// One message on the WebSocket, for the stream `id`.
+@derive(Eq, Show)
+pub enum StreamMessage {
+    Item { id: str, value: str }
+    End { id: str }
+    Error { id: str, code: str, message: str }
+    /// Not about a stream. Newer hosts may send kinds this program doesn't know.
+    Other
+}
+
+@derive(Copy, Eq, Show)
+pub enum PromptMode {
+    /// Runs after the current turn.
+    Queue
+    /// Goes to the model in the middle of the current turn.
+    Steer
+}
+
+/// How much of a session to ask for. DSH rounds it to whole turns.
+const MAX_MESSAGES: u64 = 120
+const MIN_MESSAGES: u64 = 40
+
+// ---- Reading JSON ----------------------------------------------------------
+
+/// The text under `key`, or "" if it is missing or not text.
+pub fn json_text(node: std.json.DocNode, key: str) -> str {
+    match node.get(key) {
+        .Some(value) => value.as_str() ?? ""
+        .None => ""
+    }
+}
+
+pub fn json_flag(node: std.json.DocNode, key: str) -> bool {
+    match node.get(key) {
+        .Some(value) => value.as_bool() ?? false
+        .None => false
+    }
+}
+
+/// The number under `key`, or 0. Times and sequence numbers are whole and never negative.
+pub fn json_count(node: std.json.DocNode, key: str) -> u64 {
+    match node.get(key) {
+        .Some(value) => value.as_u64() ?? 0
+        .None => 0
+    }
+}
+
+// ---- Unary calls -----------------------------------------------------------
+
+/// The body of `POST api/<method>`. `args` writes the fields of the method's arguments.
+priv fn call_body(rpc_id: str, method: str, args: (mut std.json.Writer) -> ()) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "client-request")
+        w.field_str("rpcId", rpc_id)
+        w.field_str("method", method)
+        w.field_object("payload") { mut w =>
+            w.field_object("args") { mut w => args(mut w) }
+        }
+    }
+    std.json.Writer.finish(move w)
+}
+
+pub fn list_body(rpc_id: str) -> str {
+    call_body(rpc_id, "session/list", { mut w => w.field_object("_request") { mut _ => () } })
+}
+
+/// Asks for a session's details without waking it up.
+pub fn projections_body(rpc_id: str, session: str) -> str {
+    call_body(rpc_id, "session/projections", { mut w =>
+        w.field_object("request") { mut w => w.field_str("sessionId", session) }
+    })
+}
+
+/// The title in the value of `session/projections`, or "".
+pub fn read_title(value: str) -> str {
+    let doc = std.json.Doc.parse(value) catch { std.json.Bad { .. } => return "" }
+    match doc.root().get("values") {
+        .Some(values) => json_text(values, "title")
+        .None => ""
+    }
+}
+
+pub fn prompt_body(rpc_id: str, session: str, request_id: str, mode: PromptMode, text: str) -> str {
+    call_body(rpc_id, "session/prompt", { mut w =>
+        w.field_object("request") { mut w =>
+            w.field_str("requestId", request_id)
+            w.field_str("sessionId", session)
+            w.field_str("mode", match mode { .Queue => "queue", .Steer => "steer" })
+            w.field_array("content") { mut w =>
+                w.object { mut w =>
+                    w.field_str("type", "text")
+                    w.field_str("text", text)
+                }
+            }
+        }
+    })
+}
+
+pub fn cancel_body(rpc_id: str, session: str) -> str {
+    call_body(rpc_id, "session/cancel", { mut w =>
+        w.field_object("request") { mut w => w.field_str("sessionId", session) }
+    })
+}
+
+/// The JSON value inside a successful reply to the call `rpc_id`.
+pub fn reply_value(body: str, rpc_id: str) -> str fails { Refusal, BadReply } {
+    let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => fail BadReply { why: "the reply is not JSON" } }
+    let root = doc.root()
+    if json_text(root, "type") != "server-response" || json_text(root, "rpcId") != rpc_id {
+        fail BadReply { why: "the reply is for another call" }
+    }
+    let .Some(result) = root.get("result") else { fail BadReply { why: "the reply has no result" } }
+    if json_flag(result, "ok") {
+        return match result.get("value") {
+            .Some(value) => value.encode()
+            .None => "null"
+        }
+    }
+    match result.get("error") {
+        .Some(error) => fail Refusal { code: json_text(error, "code"), message: json_text(error, "message") }
+        .None => fail BadReply { why: "the reply is neither a success nor an error" }
+    }
+}
+
+/// Reads the value of `session/list`, newest session first.
+pub fn read_sessions(value: str) -> Vec<Session> fails { BadReply } {
+    let doc = std.json.Doc.parse(value) catch { std.json.Bad { .. } => fail BadReply { why: "the session list is not JSON" } }
+    let .Some(items) = doc.root().get("items") else { fail BadReply { why: "the session list has no items" } }
+    let out: Vec<Session> = []
+    let at = items.elems()
+    while at.next(items) is .Some(item) {
+        let id = json_text(item, "sessionId")
+        if id.is_empty() { continue }
+        let title = ""
+        if item.get("projections") is .Some(projections) {
+            if projections.get("values") is .Some(values) { title = json_text(values, "title") }
+        }
+        out.push(Session {
+            id
+            title
+            cwd: json_text(item, "cwd")
+            parent: if json_text(item, "origin") == "subagent" { json_text(item, "parentSessionId") } else { "" }
+            updated_at: json_count(item, "updatedAt")
+            running: json_flag(item, "running")
+            blank: json_flag(item, "blank")
+        })
+    }
+    out.sort_by { a, b => b.updated_at.cmp(a.updated_at) }
+    out
+}
+
+/// Whether DSH says it took the prompt or the cancellation.
+pub fn read_accepted(value: str) -> bool {
+    let doc = std.json.Doc.parse(value) catch { std.json.Bad { .. } => return false }
+    json_flag(doc.root(), "accepted")
+}
+
+// ---- Streams ---------------------------------------------------------------
+
+/// Opens `session/follow`. It leaves out `activate`, so watching a session never wakes it up.
+pub fn follow_message(stream_id: str, session: str, parent: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "open")
+        w.field_str("streamId", stream_id)
+        w.field_str("endpoint", "session/follow")
+        w.field_object("payload") { mut w =>
+            w.field_object("args") { mut w =>
+                w.field_object("request") { mut w =>
+                    w.field_object("address") { mut w =>
+                        if parent.is_empty() {
+                            w.field_str("kind", "session")
+                            w.field_str("sessionId", session)
+                        } else {
+                            w.field_str("kind", "subagent")
+                            w.field_str("parentSessionId", parent)
+                            w.field_str("childSessionId", session)
+                            w.field_str("mode", "unknown")
+                        }
+                    }
+                    w.field_bool("assistantStream", true)
+                    w.field_u64("maxMessages", MAX_MESSAGES)
+                    w.field_object("turnWindow") { mut w =>
+                        w.field_u64("minMessages", MIN_MESSAGES)
+                        w.field_u64("minTurns", 2)
+                    }
+                }
+            }
+        }
+    }
+    std.json.Writer.finish(move w)
+}
+
+pub fn cancel_message(stream_id: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.field_str("type", "cancel")
+        w.field_str("streamId", stream_id)
+    }
+    std.json.Writer.finish(move w)
+}
+
+pub fn read_stream_message(text: str) -> StreamMessage {
+    let doc = std.json.Doc.parse(text) catch { std.json.Bad { .. } => return .Other }
+    let root = doc.root()
+    let id = json_text(root, "streamId")
+    if id.is_empty() { return .Other }
+    let kind = json_text(root, "type")
+    if kind == "item" {
+        return match root.get("value") {
+            .Some(value) => .Item { id, value: value.encode() }
+            .None => .Other
+        }
+    }
+    if kind == "end" { return .End { id } }
+    if kind == "error" {
+        return match root.get("error") {
+            .Some(error) => .Error { id, code: json_text(error, "code"), message: json_text(error, "message") }
+            .None => .Error { id, code: "", message: "" }
+        }
+    }
+    .Other
+}

@@ -1,0 +1,119 @@
+namespace dsh_mirror
+
+const SNAPSHOT: str = r#"{"type":"snapshot","header":{"id":"s","cwd":"/work"},"hasMore":true,"projections":{"values":{"title":"Release","modelSelection":{"lastUsed":{"model":"flash"}}}},"records":[
+{"type":"event","event":{"type":"turn/start","seq":1,"data":{}}},
+{"type":"event","event":{"type":"user/message","seq":2,"data":{"source":{"kind":"runtime-context"},"content":[{"type":"text","text":"hidden"}]}}},
+{"type":"event","event":{"type":"user/message","seq":3,"data":{"source":{"kind":"user","rpcId":"p0"},"content":[{"type":"text","text":"Check it"},{"type":"image"}]}}},
+{"type":"event","event":{"type":"assistant/message","seq":4,"data":{"message":{"content":[{"type":"reasoning","text":"Think"},{"type":"text","text":"Here"},{"type":"tool-call","name":"read"}],"source":{"model":"pro"}}}}},
+{"type":"event","event":{"type":"tool/call","seq":5,"data":{"callId":"c1","name":"read","arguments":"{\"path\":\"a\"}"}}}
+]}"#
+
+priv fn event(seq: u64, kind: str, data: str) -> str {
+    let out = r#"{"type":"event","event":{"type":""#
+    out.push(kind)
+    out.push(r#"","seq":"#)
+    out.push_u64(seq)
+    out.push(r#","data":"#)
+    out.push(data)
+    out.push("}}")
+    out
+}
+
+priv fn stream(frame: str) -> str {
+    let out = r#"{"type":"assistant-stream","frame":"#
+    out.push(frame)
+    out.push("}")
+    out
+}
+
+priv fn loaded() -> Timeline {
+    let t = Timeline.new()
+    t.apply(SNAPSHOT)
+    t
+}
+
+test "Timeline.apply builds the session from a snapshot" {
+    let t = loaded()
+    assert t.loaded && t.running && t.has_more
+    assert t.title == "Release" && t.model == "pro" && t.cwd == "/work"
+    assert t.items.len() == 3
+    assert t.items[0].kind is .Prompt && t.items[0].title == "You" && t.items[0].text == "Check it\n\n[image]"
+    assert t.items[1].kind is .Answer && t.items[1].text == "Here" && t.items[1].detail == "Think"
+    assert t.items[2].kind is .Tool && t.items[2].progress is .Pending
+}
+
+test "Timeline.apply finishes a tool call where it started" {
+    let t = loaded()
+    t.apply(event(6, "tool/result", r#"{"message":{"toolCallId":"c1","isError":false,"content":[{"type":"text","text":"ok"}]}}"#))
+    assert t.items.len() == 3
+    assert t.items[2].detail == "ok" && t.items[2].progress is .Done
+    t.apply(event(7, "tool/result", r#"{"message":{"toolCallId":"c9","toolName":"bash","isError":true,"content":[]},"error":"boom"}"#))
+    assert t.items[3].title == "bash" && t.items[3].detail == "boom" && t.items[3].progress is .Failed
+}
+
+test "Timeline.apply shows an event once, even if DSH repeats it" {
+    let t = loaded()
+    let prompt = event(8, "user/message", r#"{"source":{"kind":"user"},"content":[{"type":"text","text":"again"}]}"#)
+    t.apply(prompt)
+    t.apply(prompt)
+    assert t.items.len() == 4
+}
+
+test "Timeline.apply explains how a turn ended" {
+    let t = loaded()
+    t.apply(event(8, "turn/end", r#"{"reason":{"kind":"completed"}}"#))
+    assert !t.running && t.items.len() == 3
+    t.apply(event(9, "turn/end", r#"{"reason":{"kind":"error","error":{"message":"No credit"}}}"#))
+    assert t.items[3].kind is .Failure && t.items[3].text == "No credit"
+    t.apply(event(10, "turn/end", r#"{"reason":{"kind":"tool-blocked"}}"#))
+    assert t.items[4].title == "Turn ended: Tool blocked"
+}
+
+test "Timeline.apply grows the live answer and drops it once it is recorded" {
+    let t = loaded()
+    t.apply(stream(r#"{"type":"start","attemptId":"a"}"#))
+    t.apply(stream(r#"{"type":"chunk","attemptId":"a","chunk":{"type":"block-start","index":0,"blockType":"reasoning"}}"#))
+    t.apply(stream(r#"{"type":"chunk","attemptId":"a","chunk":{"type":"reasoning-delta","index":0,"text":"Hm"}}"#))
+    t.apply(stream(r#"{"type":"chunk","attemptId":"a","chunk":{"type":"text-delta","index":1,"text":"He"}}"#))
+    t.apply(stream(r#"{"type":"chunk","attemptId":"a","chunk":{"type":"text-delta","index":1,"text":"llo"}}"#))
+    assert t.live.len() == 2
+    assert t.live[0].kind == "reasoning" && t.live[1].text == "Hello"
+    t.apply(stream(r#"{"type":"end","attemptId":"old"}"#))
+    assert t.live.len() == 2
+    t.apply(event(8, "assistant/message", r#"{"message":{"content":[{"type":"text","text":"Hello"}]}}"#))
+    assert t.live.is_empty() && t.items[3].text == "Hello"
+}
+
+test "a sent prompt is replaced by DSH's own record of it" {
+    let t = loaded()
+    t.add_prompt("p1", "Go on")
+    assert t.items[3].progress is .Pending
+    t.apply(event(8, "user/message", r#"{"source":{"kind":"user","rpcId":"p1"},"content":[{"type":"text","text":"Go on"}]}"#))
+    assert t.items.len() == 4 && t.items[3].progress is .Done
+}
+
+test "a reconnect keeps a prompt that DSH hasn't recorded, and only that one" {
+    let t = loaded()
+    t.add_prompt("p0", "Check it")
+    t.add_prompt("p2", "Not yet recorded")
+    t.apply(SNAPSHOT)
+    assert t.items.len() == 4
+    assert t.items[3].id == "p2"
+}
+
+test "Timeline.take_prompt gives back the text of a refused prompt" {
+    let t = loaded()
+    t.add_prompt("p1", "Go on")
+    assert t.take_prompt("p1") == .Some("Go on")
+    assert t.items.len() == 3
+    assert t.take_prompt("p1") is .None
+}
+
+test "Timeline.apply survives nonsense" {
+    let t = loaded()
+    let before = t.version
+    for frame in ["", "[]", "{}", r#"{"type":"event"}"#, r#"{"type":"event","event":{"type":"tool/result","seq":99,"data":null}}"#, r#"{"type":"unknown"}"#] {
+        t.apply(frame)
+    }
+    assert t.items.len() == 3 && t.version >= before
+}

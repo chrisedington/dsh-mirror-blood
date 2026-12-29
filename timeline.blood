@@ -1,0 +1,393 @@
+/// One session as a list of things to show, built from the frames of `session/follow`.
+namespace dsh_mirror
+
+@derive(Copy, Eq, Show)
+pub enum ItemKind {
+    /// Something a person, a goal or another agent asked.
+    Prompt
+    /// What the model said. `detail` is its reasoning.
+    Answer
+    /// A tool call. `text` is its arguments and `detail` its result.
+    Tool
+    Info
+    Warning
+    Failure
+}
+
+@derive(Copy, Eq, Show)
+pub enum Progress {
+    /// A tool that is still running, or a prompt that DSH hasn't recorded yet.
+    Pending
+    Done
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct Item {
+    pub kind: ItemKind
+    /// The tool call's or the request's ID, or "".
+    pub id: str
+    pub title: str
+    pub text: str
+    pub detail: str
+    pub progress: Progress = .Done
+}
+
+/// One part of the answer that is being written now.
+@derive(Eq, Show)
+pub struct LiveBlock {
+    pub index: u64
+    /// `text`, `reasoning` or `tool-call`.
+    pub kind: str
+    pub name: str
+    pub text: str
+}
+
+pub struct Timeline {
+    pub items: Vec<Item>
+    pub live: Vec<LiveBlock>
+    pub title: str
+    pub model: str
+    pub cwd: str
+    pub running: bool
+    /// The first snapshot has arrived.
+    pub loaded: bool
+    /// DSH has messages from before the first one here.
+    pub has_more: bool
+    /// Goes up with every change, so that a view knows when to lay out again.
+    pub version: u64
+    priv attempt: str
+    priv seen: Set<u64>
+    priv confirmed: Set<str>
+}
+
+pub fn Timeline.new() -> Timeline {
+    Timeline {
+        items: []
+        live: []
+        title: ""
+        model: ""
+        cwd: ""
+        running: false
+        loaded: false
+        has_more: false
+        version: 0
+        attempt: ""
+        seen: Set.new()
+        confirmed: Set.new()
+    }
+}
+
+/// Sources that DSH writes as user messages but nobody typed.
+priv fn is_hidden_source(kind: str) -> bool {
+    match kind {
+        "runtime-context" | "skill-catalog" | "time-context" | "ptc-mode" | "agent-instructions" | "system-reminder" | "environment" => true
+        _ => false
+    }
+}
+
+priv fn is_prompt_source(kind: str) -> bool {
+    match kind {
+        "user" | "goal" | "agent-message" => true
+        _ => false
+    }
+}
+
+/// The value as text: itself if it is text, or its JSON.
+priv fn plain_or_json(node: std.json.DocNode) -> str {
+    node.as_str() ?? node.encode()
+}
+
+priv fn append_block(mut out: str, text: str) {
+    if text.is_empty() { return }
+    if !out.is_empty() { out.push("\n\n") }
+    out.push(text)
+}
+
+/// Joins the blocks of a message that people can read. Pictures and files become a short label.
+priv fn content_text(message: std.json.DocNode) -> str {
+    let .Some(content) = message.get("content") else { return "" }
+    if content.as_str() is .Some(text) { return text }
+    let out = ""
+    let at = content.elems()
+    while at.next(content) is .Some(block) {
+        match json_text(block, "type") {
+            "text" | "input_text" | "output_text" => append_block(mut out, json_text(block, "text"))
+            "image" | "image_url" | "input_image" => append_block(mut out, "[image]")
+            "file" => {
+                let name = json_text(block, "name")
+                append_block(mut out, if name.is_empty() { "[file]" } else { "[file: $name]" })
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Turns `agent-instructions` into `Agent instructions`.
+priv fn friendly(name: str) -> str {
+    let out = name.replace("-", " ").replace("_", " ")
+    if out.is_empty() || out.byte(0) >= 128 { return out }
+    let first = out[0..1].clone()
+    let rest = out[1..out.len()].clone()
+    "${std.text.upper(first)}$rest"
+}
+
+/// Applies one frame of the follow stream. A frame of an unknown kind changes nothing.
+pub fn Timeline.apply(mut t: Timeline, frame: str) {
+    let doc = std.json.Doc.parse(frame) catch { std.json.Bad { .. } => return }
+    let root = doc.root()
+    match json_text(root, "type") {
+        "snapshot" => t.load(root)
+        "event" => {
+            if root.get("event") is .Some(event) { t.record(event) }
+        }
+        "assistant-stream" => {
+            if root.get("frame") is .Some(part) { t.stream(part) }
+        }
+        _ => return
+    }
+    t.version += 1
+}
+
+/// Starts over from a snapshot. Prompts that DSH hasn't recorded yet stay at the end.
+priv fn Timeline.load(mut t: Timeline, root: std.json.DocNode) {
+    let waiting: Vec<Item> = []
+    for item in t.items {
+        if item.kind is .Prompt && item.progress is .Pending { waiting.push(item.clone()) }
+    }
+    t.items = []
+    t.live = []
+    t.attempt = ""
+    t.seen = Set.new()
+    t.confirmed = Set.new()
+    t.running = false
+    t.loaded = true
+    t.has_more = json_flag(root, "hasMore")
+    if root.get("header") is .Some(header) { t.cwd = json_text(header, "cwd") }
+    if root.get("projections") is .Some(projections) {
+        if projections.get("values") is .Some(values) {
+            let title = json_text(values, "title")
+            if !title.is_empty() { t.title = title }
+            if values.get("modelSelection") is .Some(selection) {
+                if selection.get("lastUsed") is .Some(used) { t.model = json_text(used, "model") }
+            }
+        }
+    }
+    if root.get("records") is .Some(records) {
+        let at = records.elems()
+        while at.next(records) is .Some(entry) {
+            if entry.get("event") is .Some(event) { t.record(event) }
+        }
+    }
+    for item in waiting {
+        if !t.confirmed.contains(item.id) { t.items.push(item.clone()) }
+    }
+}
+
+/// Applies one durable event. DSH may send the same one twice around a reconnect.
+priv fn Timeline.record(mut t: Timeline, event: std.json.DocNode) {
+    let seq = json_count(event, "seq")
+    if !t.seen.insert(seq) { return }
+    let .Some(data) = event.get("data") else { return }
+    match json_text(event, "type") {
+        "turn/start" => { t.running = true }
+        "turn/end" => {
+            t.running = false
+            t.end_turn(data)
+        }
+        "user/message" => t.user_message(data)
+        "assistant/message" => t.assistant_message(data)
+        "tool/call" => t.tool_call(data)
+        "tool/result" => t.tool_result(data)
+        "session/title" => {
+            let title = json_text(data, "title")
+            if !title.is_empty() { t.title = title }
+        }
+        "command/done" => {
+            let text = json_text(data, "text")
+            if !text.is_empty() { t.items.push(Item { kind: .Info, id: "", title: "Command", text, detail: "" }) }
+        }
+        _ => ()
+    }
+}
+
+priv fn Timeline.end_turn(mut t: Timeline, data: std.json.DocNode) {
+    let .Some(reason) = data.get("reason") else { return }
+    let kind = json_text(reason, "kind")
+    let (level, title): (ItemKind, str) = match kind {
+        "" | "completed" | "forked" => return
+        "error" => (.Failure, "Turn failed")
+        "aborted" => (.Warning, "Turn cancelled")
+        "max-tokens" => (.Warning, "Output limit reached")
+        _ => (.Warning, "Turn ended: ${friendly(kind)}")
+    }
+    let text = match reason.get("error") {
+        .Some(error) => {
+            let message = json_text(error, "message")
+            if message.is_empty() { plain_or_json(error) } else { message }
+        }
+        .None => ""
+    }
+    t.items.push(Item { kind: level, id: "", title, text, detail: "" })
+}
+
+priv fn Timeline.user_message(mut t: Timeline, data: std.json.DocNode) {
+    let kind = ""
+    let request = ""
+    if data.get("source") is .Some(source) {
+        kind = json_text(source, "kind")
+        request = json_text(source, "rpcId")
+    }
+    if !request.is_empty() {
+        let _ = t.confirmed.insert(request.clone())
+        t.drop_prompt(request)
+    }
+    if is_hidden_source(kind) { return }
+    let text = content_text(data)
+    if text.trim().is_empty() { return }
+    if is_prompt_source(kind) {
+        t.items.push(Item { kind: .Prompt, id: request, title: if kind == "user" { "You" } else { friendly(kind) }, text, detail: "" })
+    } else {
+        t.items.push(Item { kind: .Info, id: "", title: friendly(kind), text, detail: "" })
+    }
+}
+
+priv fn Timeline.assistant_message(mut t: Timeline, data: std.json.DocNode) {
+    t.live = []
+    t.attempt = ""
+    let .Some(message) = data.get("message") else { return }
+    if message.get("source") is .Some(source) {
+        let model = json_text(source, "model")
+        if !model.is_empty() { t.model = model }
+    }
+    let text = ""
+    let detail = ""
+    if message.get("content") is .Some(content) {
+        let at = content.elems()
+        while at.next(content) is .Some(block) {
+            match json_text(block, "type") {
+                "text" => append_block(mut text, json_text(block, "text"))
+                "reasoning" => append_block(mut detail, json_text(block, "text"))
+                _ => ()
+            }
+        }
+    }
+    if text.is_empty() && detail.is_empty() { return }
+    t.items.push(Item { kind: .Answer, id: "", title: t.model.clone(), text, detail })
+}
+
+priv fn Timeline.find_tool(t: Timeline, call: str) -> Option<u64> {
+    for i in 0..t.items.len() {
+        if t.items[i].kind is .Tool && t.items[i].id == call { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Timeline.tool_call(mut t: Timeline, data: std.json.DocNode) {
+    let call = json_text(data, "callId")
+    if t.find_tool(call) is .Some(_) { return }
+    let name = json_text(data, "name")
+    let text = match data.get("arguments") { .Some(value) => plain_or_json(value), .None => "" }
+    t.items.push(Item { kind: .Tool, id: call, title: if name.is_empty() { "tool" } else { name }, text, detail: "", progress: .Pending })
+}
+
+priv fn Timeline.tool_result(mut t: Timeline, data: std.json.DocNode) {
+    let .Some(message) = data.get("message") else { return }
+    let call = json_text(message, "toolCallId")
+    let failed = json_flag(message, "isError") || (data.get("error") is .Some(_))
+    let detail = content_text(message)
+    if detail.is_empty() {
+        if data.get("error") is .Some(error) { detail = plain_or_json(error) }
+    }
+    let progress: Progress = if failed { .Failed } else { .Done }
+    match t.find_tool(call) {
+        .Some(i) => {
+            t.items[i].detail = detail
+            t.items[i].progress = progress
+        }
+        .None => {
+            let name = json_text(message, "toolName")
+            t.items.push(Item { kind: .Tool, id: call, title: if name.is_empty() { "tool" } else { name }, text: "", detail, progress })
+        }
+    }
+}
+
+// ---- The answer being written ----------------------------------------------
+
+priv fn Timeline.stream(mut t: Timeline, frame: std.json.DocNode) {
+    let attempt = json_text(frame, "attemptId")
+    let kind = json_text(frame, "type")
+    if kind == "end" {
+        if t.attempt == attempt {
+            t.live = []
+            t.attempt = ""
+        }
+        return
+    }
+    if kind == "start" || t.attempt != attempt {
+        t.live = []
+        t.attempt = attempt
+    }
+    if frame.get("chunk") is .Some(chunk) { t.stream_chunk(chunk) }
+}
+
+/// The position of the live block `index`, which is added if it is new.
+priv fn Timeline.live_block(mut t: Timeline, index: u64, kind: str) -> u64 {
+    for i in 0..t.live.len() {
+        if t.live[i].index == index {
+            t.live[i].kind = kind.clone()
+            return i
+        }
+    }
+    t.live.push(LiveBlock { index, kind: kind.clone(), name: "", text: "" })
+    t.live.len() - 1
+}
+
+priv fn Timeline.stream_chunk(mut t: Timeline, chunk: std.json.DocNode) {
+    let index = json_count(chunk, "index")
+    match json_text(chunk, "type") {
+        "block-start" => {
+            let kind = json_text(chunk, "blockType")
+            let _ = t.live_block(index, if kind.is_empty() { "text" } else { kind })
+        }
+        "text-delta" => {
+            let i = t.live_block(index, "text")
+            t.live[i].text.push(json_text(chunk, "text"))
+        }
+        "reasoning-delta" => {
+            let i = t.live_block(index, "reasoning")
+            t.live[i].text.push(json_text(chunk, "text"))
+        }
+        "tool-call-delta" => {
+            let i = t.live_block(index, "tool-call")
+            let name = json_text(chunk, "name")
+            if !name.is_empty() { t.live[i].name = name }
+            t.live[i].text.push(json_text(chunk, "argumentsDelta"))
+        }
+        _ => ()
+    }
+}
+
+// ---- Prompts sent from here ------------------------------------------------
+
+/// Shows a prompt at once. It stays pending until DSH records it.
+pub fn Timeline.add_prompt(mut t: Timeline, request: str, text: str) {
+    t.items.push(Item { kind: .Prompt, id: request.clone(), title: "You", text: text.clone(), detail: "", progress: .Pending })
+    t.version += 1
+}
+
+/// Takes back a prompt that DSH didn't accept, and gives its text so it can be tried again.
+pub fn Timeline.take_prompt(mut t: Timeline, request: str) -> Option<str> {
+    let text: Option<str> = .None
+    for item in t.items {
+        if item.kind is .Prompt && item.progress is .Pending && item.id == request { text = .Some(item.text.clone()) }
+    }
+    t.drop_prompt(request)
+    t.version += 1
+    text
+}
+
+priv fn Timeline.drop_prompt(mut t: Timeline, request: str) {
+    t.items.retain { item => !(item.kind is .Prompt && item.progress is .Pending && item.id == request) }
+}

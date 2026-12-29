@@ -1,0 +1,207 @@
+/// Draws the app. Every state a person can be in says what is going on and what they can do next.
+namespace dsh_mirror
+
+/// With fewer columns than this, the session list and the transcript take turns.
+const SIDEBAR_FROM_COLS: u64 = 100
+const SIDEBAR_COLS: u64 = 32
+const MAX_INPUT_LINES: u64 = 6
+
+priv fn tone_style(th: tui.Theme, tone: Tone, bold: bool) -> tui.Style {
+    let pen = match tone {
+        .Text => th.text
+        .Quiet => th.quiet
+        .Accent => th.accent
+        .Good => th.ok
+        .Warn => th.warn
+        .Bad => th.danger
+    }
+    tui.Style { foreground: pen.foreground, attributes: pen.attributes, bold }
+}
+
+/// What to show in place of a transcript, as a title and an explanation, or `None` when there is one.
+pub fn empty_state(a: App) -> Option<(str, str)> {
+    if a.timeline.loaded {
+        if !a.timeline.items.is_empty() || !a.timeline.live.is_empty() { return .None }
+        if a.read_only() { return .Some(("Nothing here yet", "This subagent hasn't said anything.")) }
+        return .Some(("Nothing here yet", "Type a prompt below and press Enter. DSH runs it, and the answer appears here."))
+    }
+    match a.link {
+        .Connecting => .Some(("Connecting to DSH", a.base.clone()))
+        .Waiting => .Some(("DSH isn't reachable", "${a.why}. Trying again."))
+        .Refused => .Some(("DSH refused the token", "A DSH that restarted prints a new URL. Quit with Ctrl+C, then start again with that URL."))
+        .Closed => .Some(("Disconnected", ""))
+        .Live => {
+            if !a.open.is_empty() { return .Some(("Opening the session", a.timeline.title.clone())) }
+            if !a.listed { return .Some(("Loading your sessions", a.base.clone())) }
+            .Some(("No sessions yet", "Start one in DSH, in the browser or its own terminal. Then press Ctrl+R here."))
+        }
+    }
+}
+
+/// The word in the top right corner.
+pub fn status_word(a: App) -> (str, Tone) {
+    match a.link {
+        .Connecting => ("◌ connecting", .Quiet)
+        .Waiting => ("◌ reconnecting", .Warn)
+        .Refused => ("✗ token refused", .Bad)
+        .Closed => ("✗ closed", .Quiet)
+        .Live => if a.timeline.running { ("● working", .Accent) } else { ("● live", .Good) }
+    }
+}
+
+pub fn placeholder(a: App) -> str {
+    if a.read_only() { return "A subagent's session: watch only" }
+    if !(a.link is .Live) { return "Waiting for DSH" }
+    if a.open.is_empty() { return "Open a session to send a prompt" }
+    if a.timeline.running { return "Type a prompt. It runs after this turn." }
+    "Type a prompt. Alt+Enter starts a new line."
+}
+
+pub fn draw(mut a: App, mut v: tui.View<Msg>) {
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let input_rows = std.num.clamp(a.input.line_count(), 1, MAX_INPUT_LINES)
+    // The header, the footer and the input's border take four rows.
+    let body = std.num.max(rows, input_rows + 5) - input_rows - 4
+    let wide = cols >= SIDEBAR_FROM_COLS
+    v.col(width: .Fill, height: .Fill) { mut v =>
+        header(a, mut v, cols)
+        v.row(width: .Fill, height: .fixed(body.to_u16())) { mut v =>
+            if wide || a.browsing { sidebar(a, mut v, if wide { SIDEBAR_COLS } else { cols }, body) }
+            if wide || !a.browsing {
+                let width = if wide { cols - SIDEBAR_COLS } else { cols }
+                transcript(mut a, mut v, width, body)
+            }
+        }
+        a.input.sync_scroll_with(std.num.max(cols, 6).to_u16() - 4, input_rows.to_u16(), v.width_method)
+        let hint = placeholder(a)
+        tui.text_input_themed(mut v, "prompt", mut a.input, hint, height: .fixed(input_rows.to_u16() + 2), border: .Rounded, padding: .x(1))
+        footer(a, mut v, cols)
+    }
+    if a.help { help(mut v) }
+}
+
+priv fn header(a: App, mut v: tui.View<Msg>, cols: u64) {
+    let th = v.theme()
+    let (word, tone) = status_word(a)
+    let room = cols.saturating_sub(ui.tokens.str_width_with(word, v.width_method) + 18)
+    let title = ui.tokens.fit(one_line(a.timeline.title), room, .Right)
+    v.row(width: .Fill, height: .fixed(1), gap: 2, padding: .x(1), background: th.raised) { mut v =>
+        v.text("DSH Mirror", foreground: th.accent.foreground, bold: true)
+        v.text(title, foreground: th.text.foreground)
+        v.spacer(.Fill, .fixed(1))
+        let style = tone_style(th, tone, false)
+        v.text(word, foreground: style.foreground, attributes: style.attributes)
+    }
+}
+
+/// The session list. Rows scroll so that the cursor stays in view.
+priv fn sidebar(a: App, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let th = v.theme()
+    let room = height.saturating_sub(1)
+    let first = a.cursor.saturating_sub(room.saturating_sub(1))
+    v.col(width: .fixed(width.to_u16()), height: .Fill, background: th.sunken, clip: true) { mut v =>
+        v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+            v.text(if a.browsing { "Sessions  ↑↓ Enter" } else { "Sessions" }, foreground: th.quiet.foreground, bold: true)
+        }
+        for i in first..std.num.min(a.sessions.len(), first + room) {
+            let s = a.sessions[i].clone()
+            let on = a.browsing && i == a.cursor
+            let mark = if s.running { "●" } else if !s.parent.is_empty() { "↳" } else { " " }
+            let name = ui.tokens.fit(session_name(s), width - 5, .Right)
+            let background = if on || s.id == a.open { th.selected } else { th.sunken }
+            v.row_keyed(s.id, width: .Fill, height: .fixed(1), gap: 1, padding: .x(1), background: background, hover_background: th.raised) { mut v =>
+                v.text(if on { "›" } else { mark }, foreground: th.accent.foreground)
+                v.text(name, foreground: if s.id == a.open { th.text.foreground } else { th.quiet.foreground }, bold: s.id == a.open)
+            }
+            v.on_click(.OpenSession(s.id))
+        }
+        if a.listed && a.sessions.is_empty() {
+            v.row(padding: .x(1)) { mut v => v.text("None yet", foreground: th.quiet.foreground) }
+        }
+    }
+}
+
+/// The mark, filled up to `MARK_COLS` cells.
+pub fn padded_mark(mark: str) -> str {
+    let used = ui.tokens.str_width_with(mark, .Unicode)
+    if used >= MARK_COLS { mark.clone() } else { "$mark${" ".repeat(MARK_COLS - used)}" }
+}
+
+priv fn transcript(mut a: App, mut v: tui.View<Msg>, width: u64, height: u64) {
+    let th = v.theme()
+    let inner = width.saturating_sub(4)
+    if empty_state(a) is .Some(state) {
+        v.col(width: .Fill, height: .Fill, align: .Center, justify: .Center, gap: 1, padding: .x(2)) { mut v =>
+            v.text(state.0, foreground: th.text.foreground, bold: true)
+            v.text(one_line(state.1), foreground: th.quiet.foreground, wrap: true)
+        }
+        return
+    }
+    a.lay_out(inner, height)
+    let total = a.lines.len()
+    let end = total - a.scroll
+    let start = end.saturating_sub(height)
+    v.col(width: .Fill, height: .Fill, padding: .x(2), clip: true) { mut v =>
+        for i in start..end {
+            // On the last row, say how much is below.
+            if a.scroll > 0 && i + 1 == end {
+                v.text("↓ ${a.scroll} more lines · Ctrl+G jumps to the end", foreground: th.accent.foreground)
+                continue
+            }
+            let line = a.lines[i].clone()
+            let mark = tone_style(th, line.mark_tone, false)
+            v.rich { mut v =>
+                v.span(padded_mark(line.mark), mark)
+                v.span(line.text, tone_style(th, line.tone, line.bold))
+            }
+        }
+    }
+}
+
+priv fn footer(a: App, mut v: tui.View<Msg>, cols: u64) {
+    let th = v.theme()
+    let trouble = if a.timeline.loaded && (a.link is .Waiting || a.link is .Refused) { "${one_line(a.why)}" } else { "" }
+    let say = if a.notice.is_empty() { trouble } else { a.notice.clone() }
+    if !say.is_empty() {
+        v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+            v.text(ui.tokens.fit(say, cols.saturating_sub(2), .Right), foreground: th.warn.foreground)
+        }
+        return
+    }
+    let hints: Vec<tui.kit.KeyHint> = []
+    let used: u64 = 2
+    for (key, label) in [("Enter", "send"), ("Ctrl+B", "sessions"), ("Ctrl+C", if a.timeline.running { "stop" } else { "quit" }), ("F1", "all keys"), ("Ctrl+E", "tools"), ("Ctrl+T", "reasoning")] {
+        used += key.len() + label.len() + 3
+        if used <= cols { hints.push(tui.kit.KeyHint { key: key.clone(), label: label.clone() }) }
+    }
+    tui.kit.key_hints(mut v, "hints", hints)
+}
+
+const KEYS: [(str, str); 11] = [
+    ("Enter", "Send the prompt"),
+    ("Alt+Enter", "Start a new line (or Shift+Enter)"),
+    ("Ctrl+B or Tab", "Go to the session list and back"),
+    ("Ctrl+R", "Refresh the list and the session"),
+    ("Ctrl+T", "Show or hide reasoning"),
+    ("Ctrl+E", "Open or close tool calls"),
+    ("PgUp, PgDn", "Scroll a page; the wheel works too"),
+    ("Ctrl+G", "Jump to the end"),
+    ("Ctrl+C", "Stop the turn; twice quits"),
+    ("Esc", "Leave the session list"),
+    ("F1", "Show these keys"),
+]
+
+priv fn help(mut v: tui.View<Msg>) {
+    let th = v.theme()
+    tui.kit.modal(mut v, "help", "Keys", padding: .xy(2, 1)) { mut v =>
+        for (key, what) in KEYS {
+            v.row(gap: 2) { mut v =>
+                v.text(key, width: .fixed(14), foreground: th.accent.foreground)
+                v.text(what, foreground: th.text.foreground)
+            }
+        }
+        v.text("")
+        v.text("DSH does the work. Any key closes this.", foreground: th.quiet.foreground)
+    }
+}

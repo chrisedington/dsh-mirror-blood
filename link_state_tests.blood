@@ -1,0 +1,32 @@
+namespace dsh_mirror
+
+test "LinkState.next allows exactly these moves" {
+    let states: Vec<LinkState> = [.Connecting, .Live, .Waiting, .Refused, .Closed]
+    let events: Vec<LinkEvent> = [.Opened, .Lost, .RetryDue, .TokenRefused, .Quit]
+    let moves: Vec<(LinkState, LinkEvent, LinkState)> = [
+        (.Connecting, .Opened, .Live),
+        (.Connecting, .Lost, .Waiting),
+        (.Connecting, .TokenRefused, .Refused),
+        (.Connecting, .Quit, .Closed),
+        (.Live, .Lost, .Waiting),
+        (.Live, .Quit, .Closed),
+        (.Waiting, .RetryDue, .Connecting),
+        (.Waiting, .Quit, .Closed),
+        (.Refused, .Quit, .Closed),
+    ]
+    for state in states {
+        for event in events {
+            let want = state
+            for m in moves {
+                if m.0 == state && m.1 == event { want = m.2 }
+            }
+            assert state.next(event) == want
+        }
+    }
+}
+
+test "retry_delay_ms backs off to eight seconds" {
+    assert retry_delay_ms(1) == 500
+    assert retry_delay_ms(4) == 4_000
+    assert retry_delay_ms(50) == 8_000
+}

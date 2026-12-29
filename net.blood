@@ -1,0 +1,265 @@
+/// The two background tasks that talk to DSH. One keeps the WebSocket open and follows a session. The
+/// other makes the unary calls, so that a slow call never holds up the live view.
+namespace dsh_mirror
+
+/// What the screen asks the tasks to do.
+@derive(Eq, Show)
+pub enum Order {
+    Follow { session: str, parent: str }
+    List { cookie: str }
+    Prompt { cookie: str, session: str, request: str, mode: PromptMode, text: str }
+    Cancel { cookie: str, session: str }
+}
+
+/// What the tasks tell the screen, and what a click on the screen means.
+pub enum Msg {
+    Link { state: LinkState, why: str, cookie: str }
+    Sessions(Vec<Session>)
+    Frame { session: str, json: str }
+    /// DSH ended the stream of `session`.
+    StreamClosed { session: str, why: str }
+    PromptRefused { request: str, why: str }
+    Problem(str)
+    OpenSession(str)
+}
+
+/// The host can't be used right now. `refused` means that the token is no longer good.
+struct LinkError { why: str, refused: bool = false }
+
+/// How long the stream task waits for a frame before it looks at its orders again.
+const POLL_MS: u64 = 80
+const CONNECT_MS: u64 = 10_000
+const CALL_MS: u64 = 20_000
+const SEND_MS: u64 = 5_000
+/// One frame can hold a whole session, with every tool result in it.
+const MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024
+/// Titles that the list leaves out are fetched one by one, for this many sessions.
+const MAX_TITLES: u64 = 40
+
+/// Says what went wrong without the URL, because the connect URL carries the token.
+priv fn explain_client(err: http.ClientError) -> str {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => "DSH took too long to answer"
+            .Dns { host, .. } => "there is no host called $host"
+            .Tls { .. } => "the secure connection to DSH failed"
+            .Connect { .. } | .Transport { .. } => "DSH isn't answering"
+            _ => "the request to DSH failed"
+        }
+        .Response { status, .. } => "DSH answered with HTTP $status"
+    }
+}
+
+/// Swaps the launch token for the cookie that every later request carries.
+priv fn exchange_token(target: Target) -> str needs { http.Client } fails { LinkError } {
+    let req = http.ClientRequest.get(target.connect_url())
+        .with_timeout(http.ClientTimeout { total_ms: CONNECT_MS })
+    let reply = http.Client.execute(req) catch { e => fail LinkError { why: explain_client(e) } }
+    if reply.status == 401 {
+        fail LinkError { why: "DSH refused the token. If DSH restarted, use the new URL it printed.", refused: true }
+    }
+    if reply.status != 302 && reply.status != 303 {
+        fail LinkError { why: "DSH answered the token exchange with HTTP ${reply.status}" }
+    }
+    let header = reply.header("set-cookie") ?? ""
+    let cookie = header[0..header.find(";") ?? header.len()].trim()
+    if !cookie.contains("=") { fail LinkError { why: "DSH gave no cookie in exchange for the token" } }
+    cookie
+}
+
+priv fn call(target: Target, cookie: str, method: str, rpc_id: str, body: str) -> str
+    needs { http.Client } fails { Refusal, BadReply } {
+    let req = http.ClientRequest.post(target.api_url(method)).with_header("Cookie", cookie) catch {
+        _ => fail BadReply { why: "the cookie from DSH can't be sent back" }
+    }
+    let reply = http.Client.execute(
+        req.with_json_body(body).with_timeout(http.ClientTimeout { total_ms: CALL_MS }),
+    ) catch { e => fail BadReply { why: explain_client(e) } }
+    if !reply.is_ok() { fail BadReply { why: "DSH answered with HTTP ${reply.status}" } }
+    let text = reply.text() catch { _ => fail BadReply { why: "the reply isn't text" } }
+    reply_value(text, rpc_id)?
+}
+
+priv fn tell(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) needs { terminal.TermWakeSys } {
+    // A closed inbox means the screen is gone, and then nobody needs the message.
+    let _ = inbox.send(move msg)
+    let _ = waker.wake()
+}
+
+// ---- Unary calls -----------------------------------------------------------
+
+/// Runs until `orders` is closed.
+pub fn run_calls(target: Target, seed: u64, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { http.Client, std.sys.Clock, terminal.TermWakeSys } {
+    let ids = Ids.new(seed, wall_ms())
+    loop {
+        let order = orders.recv() catch { std.sync.ChannelClosed => break }
+        match order {
+            .List { cookie } => list_sessions(target, mut ids, cookie, inbox, waker)
+            .Prompt { cookie, session, request, mode, text } => {
+                let id = ids.next()
+                let why = try {
+                    let value = call(target, cookie, "session/prompt", id, prompt_body(id, session, request, mode, text))?
+                    if read_accepted(value) { "" } else { "DSH didn't accept the prompt" }
+                } catch {
+                    Refusal { message, .. } => message
+                    BadReply { why } => why
+                }
+                if !why.is_empty() { tell(inbox, waker, .PromptRefused { request, why }) }
+            }
+            .Cancel { cookie, session } => {
+                let id = ids.next()
+                let why = try {
+                    let value = call(target, cookie, "session/cancel", id, cancel_body(id, session))?
+                    if read_accepted(value) { "" } else { "DSH didn't cancel the turn" }
+                } catch {
+                    Refusal { message, .. } => message
+                    BadReply { why } => why
+                }
+                if !why.is_empty() { tell(inbox, waker, .Problem("Couldn't cancel: $why")) }
+            }
+            .Follow { .. } => ()
+        }
+    }
+}
+
+/// Sends the list at once, and again when the missing titles are in.
+priv fn list_sessions(target: Target, mut ids: Ids, cookie: str, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { http.Client, terminal.TermWakeSys } {
+    let id = ids.next()
+    let sessions = try { read_sessions(call(target, cookie, "session/list", id, list_body(id))?)? } catch {
+        Refusal { message, .. } => { tell(inbox, waker, .Problem("Couldn't list the sessions: $message")); return }
+        BadReply { why } => { tell(inbox, waker, .Problem("Couldn't list the sessions: $why")); return }
+    }
+    tell(inbox, waker, .Sessions(sessions.clone()))
+    let found: u64 = 0
+    for i in 0..std.num.min(sessions.len(), MAX_TITLES) {
+        if !sessions[i].title.is_empty() { continue }
+        let id = ids.next()
+        // A session that can't be read keeps its place in the list, without a title.
+        let title = try {
+            read_title(call(target, cookie, "session/projections", id, projections_body(id, sessions[i].id))?)
+        } catch {
+            Refusal { .. } => ""
+            BadReply { .. } => ""
+        }
+        if !title.is_empty() {
+            sessions[i].title = title
+            found += 1
+        }
+    }
+    if found > 0 { tell(inbox, waker, .Sessions(sessions)) }
+}
+
+// ---- The live stream -------------------------------------------------------
+
+/// Keeps the connection up, and tries again after every loss, until `orders` is closed.
+pub fn run_link(target: Target, seed: u64, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys } {
+    let ids = Ids.new(seed, wall_ms())
+    let state: LinkState = .Connecting
+    let failures: u64 = 0
+    while !(state is .Closed) {
+        match state {
+            .Connecting => {
+                let opened = false
+                let event: LinkEvent = try {
+                    let cookie = exchange_token(target)?
+                    let conn = open_socket(target, cookie)?
+                    defer conn.close(http.WsClose.normal(), 1_000)
+                    opened = true
+                    state = state.next(.Opened)
+                    tell(inbox, waker, .Link { state, why: "", cookie })
+                    follow(mut conn, mut ids, orders, inbox, waker)?
+                    .Quit
+                } catch {
+                    LinkError { why, refused } => {
+                        failures = if opened { 1 } else { failures + 1 }
+                        let event: LinkEvent = if refused { .TokenRefused } else { .Lost }
+                        tell(inbox, waker, .Link { state: state.next(event), why, cookie: "" })
+                        event
+                    }
+                }
+                state = state.next(event)
+            }
+            .Waiting => {
+                let due = std.sys.Clock.now() + retry_delay_ms(failures) * 1_000_000
+                state = state.next(wait_until(orders, due))
+                if state is .Connecting { tell(inbox, waker, .Link { state, why: "", cookie: "" }) }
+            }
+            // Nothing more to try. Wait for the person to quit.
+            .Refused => { state = state.next(wait_until(orders, std.u64.MAX)) }
+            .Live | .Closed => break
+        }
+    }
+}
+
+/// Waits for `due` or for the end of `orders`. The screen sends its orders again once the link is live.
+priv fn wait_until(orders: std.sync.Channel<Order>, due: u64) -> LinkEvent needs { std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= due { break LinkEvent.RetryDue }
+        let left = std.num.min(due - now, 1_000_000_000)
+        if orders.recv_timeout(left) is .Err(.Closed) { break LinkEvent.Quit }
+        continue
+    }
+}
+
+priv fn open_socket(target: Target, cookie: str) -> http.WsConn
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { LinkError } {
+    let config = http.WsDialConfig {
+        allow_insecure: true
+        allow_private_ips: true
+        connect_timeout_ms: CONNECT_MS
+        client: http.WsClientConfig { max_frame_bytes: MAX_FRAME_BYTES, max_message_bytes: MAX_FRAME_BYTES }
+    }
+    http.WsConn.connect(target.mux_url(), [("Cookie", cookie.clone())], .None, config) catch {
+        _ => fail LinkError { why: "DSH didn't open the live stream" }
+    }
+}
+
+/// Follows one session at a time. Ends without a failure once `orders` is closed.
+priv fn follow(mut conn: http.WsConn, mut ids: Ids, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } fails { LinkError } {
+    let stream = ""
+    let watching = ""
+    loop {
+        let next = orders.try_recv()
+        if next is .Err(.Closed) { break }
+        if next is .Ok(.Follow { session, parent }) {
+            if !stream.is_empty() { send(mut conn, cancel_message(stream))? }
+            stream = ids.next()
+            send(mut conn, follow_message(stream, session, parent))?
+            watching = session.clone()
+        }
+        let deadline = http.read_deadline(std.sys.Clock.now(), POLL_MS)
+        let event = conn.next_event(deadline) catch {
+            http.WsConnError.Transport(http.FetchError.Timeout {}) => continue
+            _ => fail LinkError { why: "the connection to DSH was lost" }
+        }
+        match event {
+            .None => fail LinkError { why: "DSH closed the connection" }
+            .Some(.Message(.Text(text))) => match read_stream_message(text) {
+                .Item { id, value } => {
+                    if id == stream { tell(inbox, waker, .Frame { session: watching.clone(), json: value }) }
+                }
+                .End { id } => {
+                    if id == stream { tell(inbox, waker, .StreamClosed { session: watching.clone(), why: "" }) }
+                }
+                .Error { id, message, .. } => {
+                    if id == stream { tell(inbox, waker, .StreamClosed { session: watching.clone(), why: message }) }
+                }
+                .Other => ()
+            }
+            _ => ()
+        }
+        continue
+    }
+}
+
+priv fn send(mut conn: http.WsConn, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { LinkError } {
+    conn.send_text(text, http.read_deadline(std.sys.Clock.now(), SEND_MS)) catch {
+        _ => fail LinkError { why: "the connection to DSH was lost" }
+    }
+}

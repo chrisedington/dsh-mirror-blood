@@ -1,0 +1,50 @@
+/// The life of the connection to DSH, as one table.
+namespace dsh_mirror
+
+/// Every state has a way out: `Connecting` and `Live` end in a failure, `Waiting` ends when its delay
+/// is over, and the two final states end the program or wait for the person to quit.
+@derive(Copy, Eq, Show)
+pub enum LinkState {
+    Connecting
+    Live
+    /// Lost the host. Another try follows after `retry_delay_ms`.
+    Waiting
+    /// DSH refused the token. Trying again can't help: a restarted host prints a new URL.
+    Refused
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub enum LinkEvent {
+    Opened
+    Lost
+    RetryDue
+    TokenRefused
+    Quit
+}
+
+/// The only place that decides a move. An event that means nothing in a state leaves it alone.
+pub fn LinkState.next(state: LinkState, event: LinkEvent) -> LinkState {
+    match (state, event) {
+        (.Closed, _) => .Closed,
+        (_, .Quit) => .Closed,
+        (.Refused, _) => .Refused,
+        (.Connecting, .Opened) => .Live,
+        (.Connecting, .Lost) => .Waiting,
+        (.Connecting, .TokenRefused) => .Refused,
+        (.Live, .Lost) => .Waiting,
+        (.Waiting, .RetryDue) => .Connecting,
+        _ => state,
+    }
+}
+
+/// 0.5 s after the first failure, doubling up to 8 s.
+pub fn retry_delay_ms(failures: u64) -> u64 {
+    match failures {
+        0 | 1 => 500,
+        2 => 1_000,
+        3 => 2_000,
+        4 => 4_000,
+        _ => 8_000,
+    }
+}

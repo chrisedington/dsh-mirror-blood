@@ -1,0 +1,55 @@
+/// The colours: dark ink with crimson, where the terminal can show them.
+namespace dsh_mirror
+
+priv fn hex(rgb: u32) -> ui.tokens.PackedColor { ui.tokens.PackedColor.hex(rgb) }
+
+priv fn ink(rgb: u32) -> tui.InkPen { tui.InkPen { foreground: hex(rgb) } }
+
+/// The theme for a terminal of this colour depth. Without true colour, the library's own colours keep
+/// text readable.
+pub fn palette(depth: std.sys.ColorDepth) -> tui.Theme {
+    if !(depth is .Truecolor) { return tui.Theme.from(.Dark, depth) }
+    tui.Theme {
+        sunken: hex(0x0b090d)
+        base: hex(0x110e14)
+        raised: hex(0x1b161f)
+        overlay: hex(0x1f1924)
+        selected: hex(0x3a1822)
+        text: ink(0xd8d1dc)
+        title: ink(0xfaf6fc)
+        quiet: ink(0xa398aa)
+        faint: ink(0x766b7e)
+        accent: ink(0xff4d67)
+        link: ink(0x86b7ff)
+        ok: ink(0x7fd99a)
+        warn: ink(0xf3bd63)
+        danger: ink(0xff8a5c)
+        border: hex(0x37303d)
+        border_focus: hex(0xff4d67)
+        depth
+        mode: .Dark
+    }
+}
+
+pub fn tone_color(th: tui.Theme, tone: Tone) -> ui.tokens.PackedColor {
+    let rich = th.depth is .Truecolor
+    match tone {
+        .Text => th.text.foreground
+        .Title => th.title.foreground
+        .Quiet => th.quiet.foreground
+        .Faint => th.faint.foreground
+        .Accent => th.accent.foreground
+        .Link => th.link.foreground
+        .Good => th.ok.foreground
+        .Warn => th.warn.foreground
+        .Bad => th.danger.foreground
+        .Code => if rich { hex(0xffb3c0) } else { th.accent.foreground }
+        .Keyword => if rich { hex(0xff8aa0) } else { th.accent.foreground }
+        .Name => if rich { hex(0x9cc9ff) } else { th.link.foreground }
+        .Literal => if rich { hex(0xf0c27b) } else { th.warn.foreground }
+    }
+}
+
+pub fn look_style(th: tui.Theme, look: Look) -> tui.Style {
+    tui.Style { foreground: tone_color(th, look.tone), bold: look.bold, italic: look.italic, strike: look.strike, underline: look.underline }
+}

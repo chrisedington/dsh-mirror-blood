@@ -1,0 +1,166 @@
+/// Starts `dsh web`, reads the address it prints, and stops it again.
+namespace dsh_mirror
+
+/// What to run, and where.
+pub struct HostOptions {
+    /// The project that DSH works in.
+    pub cwd: str
+    pub home: str
+    /// "" for the usual one, "0" for any that is free.
+    pub port: str
+}
+
+/// Runs its arguments until they end or this program does. The shell holds the other end of a pipe from
+/// here, so DSH is stopped even if this program is killed and can't do it. A second later than DSH's own
+/// limit for a clean stop, everything that is left of it is killed.
+const SUPERVISE: str = r#"exec 3<&0
+"$@" 3<&- </dev/null &
+child=$!
+( cat <&3; kill -TERM $child; sleep 8; kill -KILL -$$ ) >/dev/null 2>&1 &
+watcher=$!
+exec 3<&-
+wait $child
+code=$?
+kill $watcher 2>/dev/null
+exit $code"#
+
+/// npx itself runs in the home directory. In the project it would obey that project's `.npmrc` and
+/// `node_modules`, so an untrusted checkout could run a program that only claims to be DSH.
+const START_IN_PROJECT: str = r#"cd -- "$1" && shift && exec dsh "$@""#
+
+const READ_NS: u64 = 100_000_000
+const STOP_NS: u64 = 10_000_000_000
+/// How many of DSH's lines are kept, to explain why it didn't start.
+const LOG_LINES: u64 = 40
+
+pub fn host_command(options: HostOptions) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.cwd = options.home.clone()
+    for arg in ["-c", SUPERVISE, "sh", "npx", "-y", "--package=@deepseek-ai/dsh", "--", "sh", "-c", START_IN_PROJECT, "sh"] { cmd.args.push(arg.clone()) }
+    cmd.args.push(options.cwd.clone())
+    cmd.args.push("web")
+    cmd.args.push("--no-open")
+    if !options.port.is_empty() {
+        cmd.args.push("--port")
+        cmd.args.push(options.port.clone())
+    }
+    cmd
+}
+
+/// The address in a line like `dsh web: http://127.0.0.1:3080/?token=…`.
+pub fn read_address(line: str) -> Option<str> {
+    let prefix = "dsh web:"
+    if !line.starts_with(prefix) { return .None }
+    let url = line[prefix.len()..line.len()].trim().clone()
+    let _ = Target.parse(url) catch { BadTarget { .. } => return .None }
+    .Some(url)
+}
+
+/// The line without the value of any token in it.
+pub fn redact(line: str) -> str {
+    let mark = "token="
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let rest = line[at..line.len()].clone()
+        let found = rest.find(mark) catch {
+            std.NotFound { .. } => { out.push(rest); break }
+        }
+        out.push(rest[0..found + mark.len()])
+        out.push("…")
+        let end = found + mark.len()
+        while end < rest.len() && !(rest.byte(end) == ' ' || rest.byte(end) == '&' || rest.byte(end) == '"' || rest.byte(end) == '\'') { end += 1 }
+        at += end
+        continue
+    }
+    out
+}
+
+/// Turns DSH's own words into something a person can act on.
+pub fn explain_exit(log: Vec<str>, exit: str) -> str {
+    let last = ""
+    for line in log {
+        if line.contains("EADDRINUSE") {
+            return "Its port is taken, most likely by a DSH that is already running.\nFollow that one: dsh-mirror-blood --url 'its address'\nOr start another: dsh-mirror-blood --port 0"
+        }
+        if line.contains("npx") && line.contains("not found") {
+            return "There is no npx here. Install Node.js from https://nodejs.org, then try again."
+        }
+        if line.contains("Error") && last.is_empty() { last = line.trim().clone() }
+    }
+    if last.is_empty() {
+        for line in log { if !line.trim().is_empty() { last = line.trim().clone() } }
+    }
+    if last.is_empty() { "It ended with $exit and said nothing." } else { "It ended with $exit:\n$last" }
+}
+
+priv fn exit_text(exit: std.sys.Exit) -> str {
+    match exit {
+        .Code { code } => "exit code $code"
+        .Signal { number } => "signal $number"
+        .Unknown => "an unknown result"
+    }
+}
+
+/// Starts DSH, hands its address to the tasks that need it, and stops it once `stop` is closed.
+pub fn run_host(options: HostOptions, stop: std.sync.Channel<u8>, targets: std.sync.Channel<Target>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+    needs { std.sys.Process, std.sys.Clock, terminal.TermWakeSys } {
+    // Without an address, the tasks that wait for one have nothing to do.
+    defer std.sync.Channel.close(targets)
+    let pipes = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(host_command(options), pipes) catch {
+        std.sys.IoError { .. } => { tell(inbox, waker, .HostFailed { why: "This computer couldn't start another program." }); return }
+    }
+    let log: Vec<str> = []
+    let pending = ""
+    let ready = false
+    let give_up: u64 = 0
+    loop {
+        let bytes = std.bytes.Bytes.new()
+        // Nothing yet and a closed pipe look the same here. `try_wait` tells them apart.
+        let got = child.read_stdout_within(mut bytes, READ_NS) catch { std.sys.IoError { .. } => 0 }
+        if got > 0 {
+            pending.push(std.bytes.Bytes.into_str_lossy(move bytes))
+            loop {
+                let end = pending.find("\n") catch { std.NotFound { .. } => break }
+                let line = pending[0..end].trim_end().clone()
+                pending = pending[end + 1..pending.len()].clone()
+                if !ready {
+                    if read_address(line) is .Some(url) {
+                        ready = true
+                        tell(inbox, waker, .Address { url: url.clone() })
+                        // One for each task that waits.
+                        for _ in 0..2 {
+                            let target = Target.parse(url) catch { BadTarget { .. } => break }
+                            let _ = targets.send(target)
+                        }
+                    }
+                }
+                log.push(redact(clean(line, false)))
+                if log.len() == 2 * LOG_LINES {
+                    let kept: Vec<str> = []
+                    for i in LOG_LINES..log.len() { kept.push(log[i].clone()) }
+                    log = kept
+                }
+                continue
+            }
+            continue
+        }
+        let exit = child.try_wait() catch { std.sys.IoError { .. } => .None }
+        if exit is .Some(how) {
+            if give_up == 0 {
+                let why = if ready { "DSH stopped by itself with ${exit_text(how)}. Start this program again to go on." } else { explain_exit(log, exit_text(how)) }
+                tell(inbox, waker, .HostFailed { why })
+            }
+            break
+        }
+        if give_up == 0 && stop.try_recv() is .Err(.Closed) {
+            child.close_stdin()
+            give_up = std.sys.Clock.now() + STOP_NS
+        }
+        if give_up > 0 && std.sys.Clock.now() >= give_up { break }
+        // A pipe that is closed answers at once, and shouldn't keep a processor busy.
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    child.abort()
+}

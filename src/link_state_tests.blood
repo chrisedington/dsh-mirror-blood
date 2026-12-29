@@ -1,9 +1,17 @@
 namespace dsh_mirror
 
 test "LinkState.next allows exactly these moves" {
-    let states: Vec<LinkState> = [.Connecting, .Live, .Waiting, .Refused, .Closed]
-    let events: Vec<LinkEvent> = [.Opened, .Lost, .RetryDue, .TokenRefused, .Quit]
+    let states: Vec<LinkState> = [.Starting, .Connecting, .Live, .Waiting, .Refused, .Failed, .Closed]
+    let events: Vec<LinkEvent> = [.HostReady, .HostFailed, .Opened, .Lost, .RetryDue, .TokenRefused, .Quit]
     let moves: Vec<(LinkState, LinkEvent, LinkState)> = [
+        (.Starting, .HostReady, .Connecting),
+        (.Starting, .HostFailed, .Failed),
+        (.Starting, .Quit, .Closed),
+        (.Connecting, .HostFailed, .Failed),
+        (.Live, .HostFailed, .Failed),
+        (.Waiting, .HostFailed, .Failed),
+        (.Refused, .HostFailed, .Failed),
+        (.Failed, .Quit, .Closed),
         (.Connecting, .Opened, .Live),
         (.Connecting, .Lost, .Waiting),
         (.Connecting, .TokenRefused, .Refused),

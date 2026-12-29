@@ -43,6 +43,7 @@ pub enum PromptMode {
 /// How much of a session to ask for. DSH rounds it to whole turns.
 const MAX_MESSAGES: u64 = 120
 const MIN_MESSAGES: u64 = 40
+const OLDER_MESSAGES: u64 = 60
 
 // ---- Reading JSON ----------------------------------------------------------
 
@@ -66,6 +67,21 @@ pub fn json_count(node: std.json.DocNode, key: str) -> u64 {
     match node.get(key) {
         .Some(value) => value.as_u64() ?? 0
         .None => 0
+    }
+}
+
+/// Says which session. A subagent, which has a `parent`, is found through it.
+priv fn write_address(mut w: std.json.Writer, session: str, parent: str) {
+    w.field_object("address") { mut w =>
+        if parent.is_empty() {
+            w.field_str("kind", "session")
+            w.field_str("sessionId", session)
+        } else {
+            w.field_str("kind", "subagent")
+            w.field_str("parentSessionId", parent)
+            w.field_str("childSessionId", session)
+            w.field_str("mode", "unknown")
+        }
     }
 }
 
@@ -116,6 +132,21 @@ pub fn prompt_body(rpc_id: str, session: str, request_id: str, mode: PromptMode,
                     w.field_str("type", "text")
                     w.field_str("text", text)
                 }
+            }
+        }
+    })
+}
+
+/// Asks for the messages from before the record `before`.
+pub fn older_body(rpc_id: str, session: str, parent: str, before: u64) -> str {
+    call_body(rpc_id, "session/events", { mut w =>
+        w.field_object("request") { mut w =>
+            write_address(mut w, session, parent)
+            w.field_u64("beforeSeq", before)
+            w.field_u64("maxMessages", OLDER_MESSAGES)
+            w.field_object("turnWindow") { mut w =>
+                w.field_u64("minMessages", 20)
+                w.field_u64("minTurns", 1)
             }
         }
     })
@@ -192,17 +223,7 @@ pub fn follow_message(stream_id: str, session: str, parent: str) -> str {
         w.field_object("payload") { mut w =>
             w.field_object("args") { mut w =>
                 w.field_object("request") { mut w =>
-                    w.field_object("address") { mut w =>
-                        if parent.is_empty() {
-                            w.field_str("kind", "session")
-                            w.field_str("sessionId", session)
-                        } else {
-                            w.field_str("kind", "subagent")
-                            w.field_str("parentSessionId", parent)
-                            w.field_str("childSessionId", session)
-                            w.field_str("mode", "unknown")
-                        }
-                    }
+                    write_address(mut w, session, parent)
                     w.field_bool("assistantStream", true)
                     w.field_u64("maxMessages", MAX_MESSAGES)
                     w.field_object("turnWindow") { mut w =>

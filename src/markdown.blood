@@ -1,0 +1,371 @@
+/// Draws Markdown as styled lines: headings, lists, quotes, tables and highlighted code.
+namespace dsh_mirror
+
+/// Inside a list item or a quote.
+priv struct Level {
+    /// The marker, for the first line only.
+    first: Vec<Piece>
+    /// What stands in its place on every later line.
+    rest: Vec<Piece>
+    cols: u64
+    started: bool
+    /// Whether this level is a list, and what the levels around it had.
+    was_list: bool
+    was_fresh: bool
+}
+
+priv struct Painter {
+    out: Vec<Line>
+    levels: Vec<Level>
+    cols: u64
+    frame: Line
+    /// Blocks in a list stand close together.
+    in_list: bool
+    /// Nothing is above the next block at this level.
+    fresh: bool
+}
+
+/// Adds `source` to `out`, for a transcript of `width` cells.
+pub fn push_markdown(mut out: Vec<Line>, source: str, width: u64, frame: Line) {
+    let p = Painter { out: [], levels: [], cols: text_cols(width), frame: frame.clone(), in_list: false, fresh: true }
+    md.parse_events(source, .Gfm, { batch, mut inlines =>
+        let text = batch.text
+        for event in batch.events {
+            match event {
+                .Quote { count } => { p.space(); for _ in 0..count { p.enter([plain("▎ ", .Accent)], [plain("▎ ", .Accent)], 2, false) } }
+                .EndQuote { count } => { for _ in 0..count { p.leave() } }
+                .EndList { count, .. } => { for _ in 0..count { p.leave() } }
+                .EndItem => p.leave()
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { p.space() }
+                    p.enter_item(kind, task)
+                }
+                .Heading { level, text: span } => {
+                    p.space()
+                    let look = Look { tone: if level <= 2 { .Accent } else { .Title }, bold: true }
+                    p.flow(inline_flow(span.slice(text), look, false, mut inlines))
+                }
+                .Para { text: span, .. } => {
+                    p.space()
+                    p.flow(inline_flow(span.slice(text), Look {}, false, mut inlines))
+                }
+                .Rule => {
+                    p.space()
+                    p.line([plain("─".repeat(std.num.min(p.room(), 40)), .Faint)], .None)
+                }
+                .Code { info, text: span } => {
+                    p.space()
+                    p.code(std.text.from_utf8_lossy(info.slice(text)), std.text.from_utf8_lossy(span.slice(text)))
+                }
+                .Raw { text: span } => {
+                    p.space()
+                    let flow = Flow.new()
+                    flow.push(std.text.from_utf8_lossy(span.slice(text)).trim_end(), Look { tone: .Quiet })
+                    p.flow(flow)
+                }
+                .Table { text: span, layout } => {
+                    p.space()
+                    let body = span.slice(text)
+                    p.table(read_table(body, batch.columns[layout.start..layout.end], layout.body, mut inlines))
+                }
+            }
+        }
+    })
+    for line in move p.out { out.push(line) }
+}
+
+// ---- Nesting ---------------------------------------------------------------
+
+/// A blank line between blocks, but not before the first one and not in lists.
+priv fn Painter.space(mut p: Painter) {
+    if !p.fresh && !p.in_list { p.line([], .None) }
+    p.fresh = false
+}
+
+priv fn Painter.enter(mut p: Painter, move first: Vec<Piece>, move rest: Vec<Piece>, cols: u64, list: bool) {
+    p.levels.push(Level { first, rest, cols, started: false, was_list: p.in_list, was_fresh: p.fresh })
+    p.in_list = list
+    p.fresh = true
+}
+
+priv fn Painter.enter_item(mut p: Painter, kind: md.ListKind, task: md.TaskState) {
+    let depth: u64 = if p.in_list { 1 } else { 0 }
+    for level in p.levels { if level.was_list { depth += 1 } }
+    let (mark, tone): (str, Tone) = match task {
+        .Checked => ("✓", .Good)
+        .Unchecked => ("○", .Quiet)
+        .None => match kind {
+            .Ordered { start } => ("$start.", .Accent)
+            .Bullet => (if depth % 2 == 0 { "•" } else { "◦" }, .Accent)
+        }
+    }
+    let cols = ui.tokens.str_width_with(mark, .Unicode) + 1
+    p.enter([plain("$mark ", tone)], [plain(" ".repeat(cols), .Text)], cols, true)
+}
+
+priv fn Painter.leave(mut p: Painter) {
+    // An empty item still shows its marker.
+    let top = p.levels.len().saturating_sub(1)
+    if top < p.levels.len() && !p.levels[top].started && p.levels[top].first != p.levels[top].rest { p.line([], .None) }
+    let level = p.levels.pop() catch { std.NotFound { .. } => return }
+    p.in_list = level.was_list
+    p.fresh = false
+}
+
+/// The cells left for text at this level.
+priv fn Painter.room(p: Painter) -> u64 {
+    let used: u64 = 0
+    for level in p.levels { used += level.cols }
+    std.num.max(p.cols.saturating_sub(used), MIN_COLS)
+}
+
+priv fn Painter.line(mut p: Painter, move pieces: Vec<Piece>, ground: Ground) {
+    let all: Vec<Piece> = []
+    for i in 0..p.levels.len() {
+        let marker = if p.levels[i].started { p.levels[i].rest.clone() } else { p.levels[i].first.clone() }
+        for piece in move marker { all.push(piece) }
+        p.levels[i].started = true
+    }
+    for piece in move pieces { all.push(piece) }
+    p.out.push(Line { pieces: all, ground, ..p.frame.clone() })
+}
+
+priv fn Painter.flow(mut p: Painter, move flow: Flow) {
+    for pieces in move flow.wrap(p.room()) { p.line(pieces, .None) }
+}
+
+// ---- Text in a line --------------------------------------------------------
+
+/// Collects the parts of one paragraph, heading or cell.
+priv struct Inliner {
+    flow: Flow
+    base: Look
+    look: Look
+    /// Where the open link goes, and where its text starts.
+    target: str
+    from: u64
+}
+
+priv fn inline_flow(source: [u8], base: Look, cell: bool, mut inlines: md.Inlines) -> Flow {
+    let state = Inliner { flow: Flow.new(), base, look: base, target: "", from: 0 }
+    if cell { inlines.parse_cell(source, { part => state.add(part) }) } else { inlines.parse(source, { part => state.add(part) }) }
+    state.flow
+}
+
+priv fn Inliner.add(mut s: Inliner, part: md.Inline) {
+    match part {
+        .Text { text } => s.flow.push(std.text.from_utf8_lossy(text), s.look)
+        .Html { text } => s.flow.push(std.text.from_utf8_lossy(text), s.look)
+        .Code { text } => s.flow.push(std.text.from_utf8_lossy(text), Look { tone: .Code, ..s.look })
+        .Autolink { text, .. } => s.flow.push(std.text.from_utf8_lossy(text), Look { tone: .Link, underline: true, ..s.look })
+        .Open { tag } => match tag {
+            .Em => { s.look.italic = true }
+            .Strong => {
+                s.look.bold = true
+                if s.look.tone is .Text { s.look.tone = .Title }
+            }
+            .Del => { s.look.strike = true }
+        }
+        .Close { tag } => match tag {
+            .Em => { s.look.italic = s.base.italic }
+            .Strong => {
+                s.look.bold = s.base.bold
+                if s.look.tone is .Title { s.look.tone = s.base.tone }
+            }
+            .Del => { s.look.strike = s.base.strike }
+        }
+        .Link { dest, .. } => {
+            s.target = std.text.from_utf8_lossy(dest)
+            s.from = s.flow.text.len()
+            s.look.tone = .Link
+            s.look.underline = true
+        }
+        .EndLink => {
+            s.look.tone = s.base.tone
+            s.look.underline = s.base.underline
+            // Say where a link goes, unless its text already does.
+            let shown = s.flow.text[s.from..s.flow.text.len()].clone()
+            if s.target.starts_with("http") && shown != s.target { s.flow.push(" (${s.target})", Look { tone: .Faint }) }
+        }
+        .Image { .. } => s.flow.push("[image: ", Look { tone: .Quiet })
+        .EndImage => s.flow.push("]", Look { tone: .Quiet })
+        .Break { kind } => s.flow.push(if kind is .Hard { "\n" } else { " " }, s.look)
+    }
+}
+
+// ---- Code ------------------------------------------------------------------
+
+priv fn code_tone(tone: syntax.Tone) -> Tone {
+    match tone {
+        .Keyword | .Operator => .Keyword
+        .StringLit | .Addition => .Good
+        .Comment => .Faint
+        .Number | .Constant => .Literal
+        .Type | .Function | .Property => .Name
+        .Deletion => .Bad
+        .Info => .Accent
+        _ => .Text
+    }
+}
+
+/// The highlighter's name for a language. Those it doesn't know borrow the rules of a close relative.
+priv fn lexer_name(name: str) -> str {
+    match std.text.lower(name) {
+        "go" | "golang" | "zig" => "swift"
+        "java" | "csharp" | "cs" | "scala" | "dart" | "groovy" => "kotlin"
+        "php" => "javascript"
+        "ruby" | "rb" | "elixir" => "python"
+        other => other.clone()
+    }
+}
+
+priv fn Painter.code(mut p: Painter, info: str, body: str) {
+    let language = one_line(info)
+    let name = language[0..language.find(" ") ?? language.len()].clone()
+    let room = std.num.max(p.room(), MIN_COLS) - 1
+    p.line([plain(if name.is_empty() { "" } else { " $name" }, .Faint)], .Panel)
+    let lexer = syntax.start(lexer_name(name))
+    for raw in clean(body, true).trim_end().split("\n") {
+        let flow = Flow.new()
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, raw, mut spans)
+        let at: u64 = 0
+        for span in spans {
+            if span.start > at { flow.push(raw[at..span.start], Look {}) }
+            flow.push(raw[span.start..span.end], Look { tone: code_tone(span.tone) })
+            at = span.end
+        }
+        if at < raw.len() { flow.push(raw[at..raw.len()], Look {}) }
+        for pieces in move flow.wrap(room) {
+            let line: Vec<Piece> = [plain(" ", .Text)]
+            for piece in move pieces { line.push(piece) }
+            p.line(line, .Panel)
+        }
+    }
+    p.line([], .Panel)
+}
+
+// ---- Tables ----------------------------------------------------------------
+
+priv struct Table {
+    rows: Vec<Vec<Flow>>
+    aligns: Vec<md.Align>
+}
+
+priv fn read_table(source: [u8], columns: [md.TableColumn], body: u64, mut inlines: md.Inlines) -> Table {
+    let aligns: Vec<md.Align> = []
+    let head: Vec<Flow> = []
+    for column in columns {
+        aligns.push(column.align)
+        head.push(inline_flow(column.cell.slice(source), Look { tone: .Title, bold: true }, true, mut inlines))
+    }
+    let rows: Vec<Vec<Flow>> = [head]
+    let cells: Vec<md.Span> = []
+    for raw in std.text.from_utf8_lossy(source[body..source.len]).split("\n") {
+        if raw.trim().is_empty() { continue }
+        cells.clear()
+        md.split_table_row(raw, mut cells)
+        let row: Vec<Flow> = []
+        for i in 0..aligns.len() {
+            row.push(if i < cells.len() { inline_flow(cells[i].slice(raw), Look {}, true, mut inlines) } else { Flow.new() })
+        }
+        rows.push(row)
+    }
+    Table { rows, aligns }
+}
+
+/// The width of every column. The widest ones give way until the table fits in `room`.
+priv fn table_cols(table: Table, room: u64) -> Vec<u64> {
+    let cols: Vec<u64> = []
+    for i in 0..table.aligns.len() {
+        let widest: u64 = 3
+        for row in table.rows { widest = std.num.max(widest, row[i].cols()) }
+        cols.push(widest)
+    }
+    loop {
+        let total: u64 = cols.len().saturating_sub(1) * 3
+        let big: u64 = 0
+        for i in 0..cols.len() {
+            total += cols[i]
+            if cols[i] > cols[big] { big = i }
+        }
+        if total <= room || cols[big] <= 4 { break }
+        cols[big] -= std.num.max(std.num.min(total - room, cols[big] / 8), 1)
+        continue
+    }
+    cols
+}
+
+priv fn Painter.table(mut p: Painter, move table: Table) {
+    if table.aligns.is_empty() { return }
+    let cols = table_cols(table, p.room())
+    for r in 0..table.rows.len() {
+        let cells: Vec<Vec<Vec<Piece>>> = []
+        let height: u64 = 1
+        for i in 0..cols.len() {
+            let lines = table.rows[r][i].wrap(cols[i])
+            height = std.num.max(height, lines.len())
+            cells.push(lines)
+        }
+        for y in 0..height {
+            let line: Vec<Piece> = []
+            for i in 0..cols.len() {
+                if i > 0 { line.push(plain(" │ ", .Faint)) }
+                let used: u64 = 0
+                let cell: Vec<Piece> = if y < cells[i].len() { cells[i][y].clone() } else { [] }
+                for piece in cell { used += ui.tokens.str_width_with(piece.text, .Unicode) }
+                let free = cols[i].saturating_sub(used)
+                let before = match table.aligns[i] { .Right => free, .Center => free / 2, _ => 0 }
+                if before > 0 { line.push(plain(" ".repeat(before), .Text)) }
+                for piece in move cell { line.push(piece) }
+                if free > before { line.push(plain(" ".repeat(free - before), .Text)) }
+            }
+            p.line(line, .None)
+        }
+        if r == 0 {
+            let rule = ""
+            for i in 0..cols.len() {
+                if i > 0 { rule.push("─┼─") }
+                rule.push("─".repeat(cols[i]))
+            }
+            p.line([plain(rule, .Faint)], .None)
+        }
+    }
+}
+
+// ---- Unfinished text --------------------------------------------------------
+
+/// Text that is still being written, with an open `code` or **bold** closed. Otherwise its signs would
+/// show until the rest arrives.
+pub fn close_open_marks(source: str) -> str {
+    let fenced = false
+    let tail: u64 = 0
+    let at: u64 = 0
+    // Marks don't reach past a blank line, and mean nothing inside a code block.
+    for line in source.split("\n") {
+        let text = line.trim()
+        if text.starts_with("```") { fenced = !fenced }
+        at = std.num.min(at + line.len() + 1, source.len())
+        if text.is_empty() || text.starts_with("```") { tail = at }
+    }
+    if fenced { return source.clone() }
+    let code = false
+    let bold = false
+    let i = tail
+    while i < source.len() {
+        if source.byte(i) == '`' {
+            code = !code
+        } else if !code && source.byte(i) == '*' && i + 1 < source.len() && source.byte(i + 1) == '*' {
+            bold = !bold
+            i += 1
+        }
+        i += 1
+    }
+    if !code && !bold { return source.clone() }
+    let text = source.trim_end()
+    let mark = if code { "`" } else { "**" }
+    // A mark with nothing after it yet has nothing to show.
+    let out = if text.ends_with(mark) { text[0..text.len() - mark.len()].clone() } else { "$text$mark" }
+    if code && bold { out.push("**") }
+    out
+}

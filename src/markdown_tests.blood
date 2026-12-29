@@ -1,0 +1,90 @@
+namespace dsh_mirror
+
+priv fn drawn(source: str, width: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    push_markdown(mut out, source, width, Line {})
+    out
+}
+
+/// The text of every line, with spaces at the end taken off.
+priv fn texts(source: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in drawn(source, width) { out.push(text_of(line.pieces).trim_end().clone()) }
+    out
+}
+
+/// The look of the piece that says `text`. A struck-through warning stands for "there is none".
+priv fn look_of(source: str, text: str) -> Look {
+    for line in drawn(source, 80) {
+        for piece in line.pieces { if piece.text == text { return piece.look } }
+    }
+    Look { tone: .Bad, strike: true }
+}
+
+test "Markdown marks show as looks, not as signs" {
+    assert texts("Here is the **checklist** for *now*, `go test` and ~~old~~.", 80) == ["Here is the checklist for now, go test and old."]
+    assert look_of("a **b** c", "b").bold && !look_of("a **b** c", " c").bold
+    assert look_of("a *b*", "b").italic && look_of("a ~~b~~", "b").strike
+    assert look_of("a `b`", "b").tone is .Code
+    assert look_of("## Title", "Title").tone is .Accent
+}
+
+test "lists nest, count and tick" {
+    assert texts("- one\n- two\n  - inner\n- three", 80) == ["• one", "• two", "  ◦ inner", "• three"]
+    assert texts("3. c\n4. d", 80) == ["3. c", "4. d"]
+    assert texts("- [x] done\n- [ ] open", 80) == ["✓ done", "○ open"]
+    assert texts("- a long item that wraps", 16) == ["• a long item", "  that wraps"]
+}
+
+test "blocks are apart, and quotes keep their bar" {
+    assert texts("one\n\ntwo\n\n> said\n\nend", 80) == ["one", "", "two", "", "▎ said", "", "end"]
+}
+
+test "code keeps its shape and gets a panel" {
+    let lines = drawn("```go\nfunc main() {\n    x := 1\n}\n```", 80)
+    let shape: Vec<str> = []
+    for line in lines {
+        assert line.ground is .Panel
+        shape.push(text_of(line.pieces).trim_end().clone())
+    }
+    assert shape == [" go", " func main() {", "     x := 1", " }", ""]
+    assert look_of("```go\nfunc main() {}\n```", "func").tone is .Keyword
+    assert look_of("```diff\n+new\n```", "+new").tone is .Good
+}
+
+test "tables line up and fit" {
+    let source = "| Name | Count |\n| --- | ---: |\n| a | 1 |\n| long name | 200 |"
+    assert texts(source, 80) == ["Name      │ Count", "──────────┼──────", "a         │     1", "long name │   200"]
+    let wide = "| A | B |\n| --- | --- |\n| ${"word ".repeat(30)} | ${"other ".repeat(30)} |"
+    for line in drawn(wide, 40) { assert ui.tokens.str_width_with(text_of(line.pieces), .Unicode) <= 38 }
+}
+
+test "links say where they go once" {
+    assert texts("[docs](https://e.com/a)", 80) == ["docs (https://e.com/a)"]
+    assert texts("https://e.com/a", 80) == ["https://e.com/a"]
+}
+
+test "half-written Markdown draws at every length" {
+    let source = "# Plan\n\n- **one** `two`\n\n```go\nfunc a() {}\n```\n\n| A | B |\n| --- | --- |\n| 日本 | [x](http://y) |\n\n> end"
+    for end in 0..source.len() + 1 {
+        if !source.is_char_boundary(end) { continue }
+        for line in drawn(source[0..end], 24) { assert ui.tokens.str_width_with(text_of(line.pieces), .Unicode) <= 22 }
+    }
+}
+
+test "Markdown can't bring control characters back" {
+    for line in drawn("a &#27;]0;x&#7; b `\u{1b}[2J` [l](http://\u{9b}2J)\n\n```\n\u{1b}c\n```", 80) {
+        for piece in line.pieces { assert !terminal.has_term_hazard(piece.text) }
+    }
+}
+
+test "marks that are still open look closed" {
+    assert close_open_marks("All rows take **41") == "All rows take **41**"
+    assert close_open_marks("All rows take **41 ") == "All rows take **41**"
+    assert close_open_marks("All rows take **") == "All rows take "
+    assert close_open_marks("Run `go te") == "Run `go te`"
+    assert close_open_marks("Run `") == "Run "
+    assert close_open_marks("**Run `go") == "**Run `go`**"
+    // Text that is complete, code blocks and earlier paragraphs stay as they are.
+    for done in ["", "a **b** c `d`", "```\na ** b `c", "2 ** 3 is open\n\nbut this is new", "`a ** b`"] { assert close_open_marks(done) == done }
+}

@@ -1,0 +1,113 @@
+/// Turns a session's items into lines.
+namespace dsh_mirror
+
+@derive(Copy, Eq, Show)
+pub struct Shown {
+    pub reasoning: bool = true
+    /// Whole tool arguments and results, not one line each.
+    pub tools: bool = false
+}
+
+/// An open tool result stops here. The whole of it is in DSH.
+const MAX_TOOL_LINES: u64 = 60
+
+/// One line that says what a tool was asked to do.
+pub fn tool_summary(arguments: str) -> str {
+    let doc = std.json.Doc.parse(arguments) catch { std.json.Bad { .. } => return one_line(arguments) }
+    let root = doc.root()
+    for key in ["description", "command", "path", "file_path", "query", "url", "code", "pattern", "objective"] {
+        let value = json_text(root, key)
+        if !value.trim().is_empty() { return one_line(value) }
+    }
+    if root.len() == 0 { return "" }
+    one_line(arguments)
+}
+
+priv fn blank(mut out: Vec<Line>) {
+    if !out.is_empty() { out.push(Line {}) }
+}
+
+priv fn tool_line(mut out: Vec<Line>, name: str, arguments: str, progress: Progress, width: u64) {
+    let (mark, tone): (str, Tone) = match progress {
+        .Pending => ("◐", .Accent)
+        .Done => ("✓", .Good)
+        .Failed => ("✗", .Bad)
+    }
+    let title = ui.tokens.fit(one_line(name), text_cols(width), .Right)
+    let left = text_cols(width).saturating_sub(ui.tokens.str_width_with(title, .Unicode) + 2)
+    let pieces: Vec<Piece> = [Piece { text: title, look: Look { tone: .Text, bold: true } }]
+    if left > 4 { pieces.push(plain("  ${ui.tokens.fit(tool_summary(arguments), left, .Right)}", .Quiet)) }
+    out.push(Line { mark, mark_tone: tone, pieces })
+}
+
+priv fn push_reasoning(mut out: Vec<Line>, text: str, width: u64) {
+    push_text(mut out, text, width, Look { tone: .Quiet, italic: true }, Line { mark: "┊" }, std.u64.MAX)
+}
+
+priv fn push_prompt(mut out: Vec<Line>, item: Item, width: u64) {
+    let frame = Line { mark: "▌", mark_tone: .Accent, ground: .Prompt }
+    let head: Vec<Piece> = [Piece { text: item.title.clone(), look: Look { tone: .Accent, bold: true } }]
+    if item.progress is .Pending { head.push(plain("  sending…", .Quiet)) }
+    out.push(Line { pieces: head, ..frame.clone() })
+    push_text(mut out, item.text, width, Look { tone: .Title }, frame, std.u64.MAX)
+}
+
+/// Adds the lines of one recorded item.
+priv fn item_lines(mut out: Vec<Line>, item: Item, width: u64, shown: Shown) {
+    match item.kind {
+        .Prompt => push_prompt(mut out, item, width)
+        .Answer => {
+            if shown.reasoning && !item.detail.is_empty() {
+                push_reasoning(mut out, item.detail, width)
+                if !item.text.is_empty() { out.push(Line {}) }
+            }
+            if !item.text.is_empty() { push_markdown(mut out, item.text, width, Line {}) }
+        }
+        .Tool => {
+            tool_line(mut out, item.title, item.text, item.progress, width)
+            let tone: Tone = if item.progress is .Failed { .Bad } else { .Quiet }
+            if shown.tools {
+                if !item.text.is_empty() { push_text(mut out, item.text, width, Look { tone: .Faint }, Line { mark: "→" }, MAX_TOOL_LINES) }
+                if !item.detail.is_empty() { push_text(mut out, item.detail, width, Look { tone }, Line { mark: "│" }, MAX_TOOL_LINES) }
+            } else if item.progress is .Failed && !item.detail.is_empty() {
+                push_text(mut out, item.detail, width, Look { tone }, Line { mark: "│", mark_tone: .Bad }, 4)
+            }
+        }
+        .Info => {
+            let text = ui.tokens.fit("${item.title}  ${one_line(item.text)}", text_cols(width), .Right)
+            out.push(Line { mark: "·", pieces: [plain(text, .Faint)] })
+        }
+        .Warning | .Failure => {
+            let tone: Tone = if item.kind is .Failure { .Bad } else { .Warn }
+            out.push(Line { mark: "▲", mark_tone: tone, pieces: [Piece { text: item.title.clone(), look: Look { tone, bold: true } }] })
+            if !item.text.is_empty() { push_text(mut out, item.text, width, Look {}, Line { mark: "│", mark_tone: tone }, std.u64.MAX) }
+        }
+    }
+}
+
+/// Every recorded item. Tool calls that follow each other stay together.
+pub fn item_block(items: Vec<Item>, width: u64, shown: Shown) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for i in 0..items.len() {
+        if items[i].kind is .Answer && items[i].text.is_empty() && !shown.reasoning { continue }
+        let joined = i > 0 && items[i].kind is .Tool && items[i - 1].kind is .Tool
+        if !joined { blank(mut out) }
+        item_lines(mut out, items[i], width, shown)
+    }
+    out
+}
+
+/// The answer that is being written, to go below `item_block`.
+pub fn live_block_lines(live: Vec<LiveBlock>, width: u64, shown: Shown) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for block in live {
+        if block.kind == "tool-call" {
+            out.push(Line {})
+            tool_line(mut out, block.name, block.text, .Pending, width)
+        } else if !block.text.is_empty() && (shown.reasoning || block.kind != "reasoning") {
+            out.push(Line {})
+            if block.kind == "reasoning" { push_reasoning(mut out, block.text, width) } else { push_markdown(mut out, close_open_marks(block.text), width, Line {}) }
+        }
+    }
+    out
+}

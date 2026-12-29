@@ -1,0 +1,184 @@
+/// Puts the screen together: header, sessions, transcript, prompt and footer.
+namespace dsh_mirror
+
+/// With fewer columns than this, the session list and the transcript take turns.
+const SIDEBAR_FROM_COLS: u64 = 100
+const MAX_INPUT_LINES: u64 = 8
+/// Longer lines than this are hard to read.
+const MAX_TEXT_COLS: u64 = 112
+
+/// The word in the top right corner.
+pub fn status_word(a: App) -> (str, Tone) {
+    match a.link {
+        .Starting => ("starting", .Quiet)
+        .Connecting => ("connecting", .Quiet)
+        .Waiting => ("reconnecting", .Warn)
+        .Refused => ("token refused", .Bad)
+        .Failed => ("DSH stopped", .Bad)
+        .Closed => ("closed", .Quiet)
+        .Live => if a.timeline.running { ("working", .Accent) } else { ("live", .Good) }
+    }
+}
+
+pub fn placeholder(a: App) -> str {
+    if a.watch_only { return "Watching only" }
+    if a.read_only() { return "A subagent's session: watch only" }
+    if a.link is .Failed || a.link is .Refused { return "Not connected" }
+    if !(a.link is .Live) { return "Waiting for DSH" }
+    if a.open.is_empty() { return "Open a session to send a prompt" }
+    if a.timeline.running {
+        return if a.mode is .Steer { "Steer the running turn" } else { "Type a prompt. It runs after this turn." }
+    }
+    "Type a prompt. Alt+Enter starts a new line."
+}
+
+pub fn draw(mut a: App, mut v: tui.View<Msg>) {
+    let cols = v.width().to_u64()
+    let rows = v.height().to_u64()
+    let input_rows = std.num.clamp(a.input.line_count(), 1, MAX_INPUT_LINES)
+    // The header, the footer and the prompt's border take four rows.
+    let body = std.num.max(rows, input_rows + 5) - input_rows - 4
+    let wide = cols >= SIDEBAR_FROM_COLS
+    let th = v.theme()
+    v.col(width: .Fill, height: .Fill, background: th.base) { mut v =>
+        header(a, mut v, cols)
+        v.row(width: .Fill, height: .fixed(body.to_u16())) { mut v =>
+            if wide || a.browsing { draw_sidebar(a, mut v, if wide { SIDEBAR_COLS } else { cols }, body, wide) }
+            if wide || !a.browsing {
+                let width = if wide { cols - SIDEBAR_COLS } else { cols }
+                transcript(mut a, mut v, width, body)
+            }
+        }
+        a.input.sync_scroll_with(std.num.max(cols, 6).to_u16() - 4, input_rows.to_u16(), v.width_method)
+        let hint = placeholder(a)
+        let edge = if a.browsing || !(a.link is .Live) || a.read_only() { th.border } else { th.border_focus }
+        tui.text_input_themed(mut v, "prompt", mut a.input, hint, height: .fixed(input_rows.to_u16() + 2), border: .Rounded, border_color: edge, padding: .x(1), disabled: a.browsing || a.read_only())
+        footer(a, mut v, cols)
+    }
+    if a.help { help(mut v) }
+}
+
+priv fn header(a: App, mut v: tui.View<Msg>, cols: u64) {
+    let th = v.theme()
+    let (word, tone) = status_word(a)
+    let wide = cols >= SIDEBAR_FROM_COLS
+    let busy = a.timeline.running || a.link is .Starting || a.link is .Connecting || a.link is .Waiting
+    let dot = if a.link is .Refused || a.link is .Failed { "✗" } else if busy { spinner(v.now()) } else { "●" }
+    let model = if wide { one_line(a.timeline.model) } else { "" }
+    let name = if wide { "DSH Mirror" } else { "DSH" }
+    let taken = name.len() + word.len() + ui.tokens.str_width_with(model, v.width_method) + 13
+    let title = ui.tokens.fit(one_line(a.timeline.title), cols.saturating_sub(taken), .Right)
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1), background: th.raised) { mut v =>
+        v.text("◆ ", foreground: th.accent.foreground)
+        v.text(name, foreground: th.title.foreground, bold: true)
+        v.text("  $title", foreground: th.text.foreground)
+        v.spacer(.Fill, .fixed(1))
+        if !model.is_empty() { v.text("$model   ", foreground: th.faint.foreground) }
+        v.text("$dot $word", foreground: tone_color(th, tone))
+    }
+}
+
+/// The mark, filled up to `MARK_COLS` cells.
+pub fn padded_mark(mark: str) -> str {
+    let used = ui.tokens.str_width_with(mark, .Unicode)
+    if used >= MARK_COLS { mark.clone() } else { "$mark${" ".repeat(MARK_COLS - used)}" }
+}
+
+priv fn transcript(mut a: App, mut v: tui.View<Msg>, width: u64, height: u64) {
+    if empty_state(a) is .Some(state) {
+        draw_state(state, mut v, width, height)
+        return
+    }
+    let th = v.theme()
+    let inner = std.num.min(width.saturating_sub(4), MAX_TEXT_COLS)
+    let top = if a.timeline.has_more { 1 } else { 0 }
+    a.lay_out(inner, height - top)
+    let total = a.lines.len()
+    let end = total - a.scroll
+    let start = end.saturating_sub(height - top)
+    v.col(width: .fixed((inner + 4).to_u16()), height: .Fill, padding: .x(2), clip: true) { mut v =>
+        if top > 0 {
+            let text = if a.reading_older { "${spinner(v.now())} loading older messages" } else if start == 0 { "↑ Ctrl+O loads older messages" } else { "" }
+            v.text(text, foreground: th.faint.foreground)
+        }
+        for i in start..end {
+            // On the last row, say how much is below.
+            if a.scroll > 0 && i + 1 == end {
+                v.rich { mut v =>
+                    v.span(" ↓ ${a.scroll} more lines ", tui.Style { foreground: th.title.foreground, background: th.selected, bold: true })
+                    v.span("  Ctrl+G jumps to the end", tui.Style { foreground: th.faint.foreground })
+                }
+                continue
+            }
+            let line = a.lines[i].clone()
+            let ground = match line.ground { .None => th.base, .Panel => th.sunken, .Prompt => th.raised }
+            v.row(width: .Fill, height: .fixed(1), background: ground) { mut v =>
+                v.rich { mut v =>
+                    v.span(padded_mark(line.mark), tui.Style { foreground: tone_color(th, line.mark_tone) })
+                    for piece in line.pieces { v.span(piece.text, look_style(th, piece.look)) }
+                }
+            }
+        }
+    }
+}
+
+priv fn footer(a: App, mut v: tui.View<Msg>, cols: u64) {
+    let th = v.theme()
+    let trouble = if a.timeline.loaded && (a.link is .Waiting || a.link is .Refused || a.link is .Failed) { one_line(a.why) } else { "" }
+    let say = if a.notice.is_empty() { trouble } else { a.notice.clone() }
+    if !say.is_empty() {
+        v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+            v.text(ui.tokens.fit(say, cols.saturating_sub(2), .Right), foreground: th.warn.foreground)
+        }
+        return
+    }
+    let stop = if a.timeline.running && !a.read_only() { "stop" } else { "quit" }
+    let hints: [(str, str); 7] = if a.browsing {
+        [("↑↓", "move"), ("Enter", "open"), ("Esc", "back"), ("", ""), ("", ""), ("", ""), ("", "")]
+    } else {
+        [("Enter", "send"), ("Ctrl+B", "sessions"), ("Ctrl+C", stop), ("F1", "all keys"), ("Ctrl+E", "tools"), ("Ctrl+T", "reasoning"), ("Ctrl+S", if a.mode is .Queue { "steer" } else { "queue" })]
+    }
+    let used: u64 = 2
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+        for (key, label) in hints {
+            if key.is_empty() { break }
+            let cells = ui.tokens.str_width_with(key, .Unicode) + label.len() + 4
+            if used + cells > cols + 3 { break }
+            used += cells
+            v.text(key, foreground: th.quiet.foreground, bold: true)
+            v.text(" $label   ", foreground: th.faint.foreground)
+        }
+    }
+}
+
+const KEYS: [(str, str); 15] = [
+    ("Enter", "Send the prompt"),
+    ("Alt+Enter", "Start a new line (or Shift+Enter)"),
+    ("Ctrl+C", "Stop the turn; twice quits"),
+    ("Ctrl+S", "Queue prompts, or steer the turn"),
+    ("", ""),
+    ("Ctrl+B, Tab", "Find and open a session"),
+    ("Ctrl+R", "Refresh the list and the session"),
+    ("Ctrl+L", "Copy DSH's address for a browser"),
+    ("", ""),
+    ("PgUp, PgDn", "Scroll; the wheel works too"),
+    ("Ctrl+G", "Jump to the end"),
+    ("Ctrl+O", "Load older messages"),
+    ("Ctrl+T", "Show or hide reasoning"),
+    ("Ctrl+E", "Open or close tool calls"),
+    ("F1", "Show these keys"),
+]
+
+priv fn help(mut v: tui.View<Msg>) {
+    let th = v.theme()
+    tui.kit.modal(mut v, "help", "Keys", padding: .xy(2, 1)) { mut v =>
+        for (key, what) in KEYS {
+            v.row(gap: 2) { mut v =>
+                v.text(key, width: .fixed(12), foreground: th.accent.foreground, bold: true)
+                v.text(what, foreground: th.text.foreground)
+            }
+        }
+        v.text("")
+        v.text("Any key closes this", foreground: th.faint.foreground)
+    }
+}

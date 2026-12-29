@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs dsh-mirror-blood from its GitHub releases:
 #
-#   curl -fsSL https://raw.githubusercontent.com/chrisedington/dsh-mirror-blood/main/install.sh | sh
+#   curl -fsSL https://github.com/chrisedington/dsh-mirror-blood/raw/main/install.sh | sh
 #
 # VERSION=v0.2.0 picks a release, and BIN=/some/folder says where it goes (~/.local/bin).
 # The whole script is one function, so a download that breaks off half-way runs nothing.

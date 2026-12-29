@@ -22,14 +22,14 @@ One small native program, written in [Blood](https://blood-lang.org/).
 
 | 8 ms | 5 MB | 3 MB | 0 |
 | :---: | :---: | :---: | :---: |
-| from start to your session | of memory | on disk | files written |
+| to your session, once DSH runs | of memory | on disk | files written |
 
 </div>
 
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/chrisedington/dsh-mirror-blood/main/install.sh | sh
+curl -fsSL https://github.com/chrisedington/dsh-mirror-blood/raw/main/install.sh | sh
 ```
 
 Then, in your project's folder:
@@ -113,11 +113,11 @@ That DSH keeps running when you quit.
 | | This one | `dsh-tui-mirror` |
 | --- | --- | --- |
 | Install | One program | `npx dsh-tui-mirror`, with Node.js 26.4 or newer |
-| From start to a session | 8 ms | 149 ms |
+| To a session, once DSH runs | 8 ms | 149 ms |
 | Memory | 5 MB | 148 MB |
 | Only there | | A command palette, a light theme, copying a reply, opening in a [Rex](https://www.superlogical.com/rex/docs/) tab |
 
-Each figure is the middle one of five runs on a Mac with Apple silicon, following the [demo host](demo/host.py). Starting DSH itself takes a few seconds more with either.
+Each figure is the middle one of five runs on a Mac with Apple silicon, following the [demo host](demo/host.py). Starting DSH first takes a few seconds with either.
 
 ## Why Blood?
 

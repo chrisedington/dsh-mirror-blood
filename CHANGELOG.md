@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- Brings back earlier prompts with Up and Down, and keeps what you were typing.
+- Starts new sessions (Ctrl+N). With no session open, the first prompt starts one.
+- Opens DSH in the browser (Ctrl+O).
+- Changes a session's permissions (Shift+Tab): Read Only, Workspace Write or Full Access.
+- Shows DSH's requests and questions, and sends your answers.
+- Shows the goal in a bar, with its round and state.
+- Finds every command in one menu (Ctrl+P), and passes slash commands on to DSH.
+- Copies the last answer, from the menu.
+
+Ctrl+O used to load older messages. They now load when you scroll to the top, or from the menu.
+
 ## 0.2.0
 
 The first release with ready-made programs, for Macs with Apple silicon and for Linux.

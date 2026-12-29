@@ -1,0 +1,67 @@
+/// A list that is searched by typing, and walked with the arrow keys.
+namespace dsh_mirror
+
+pub struct Picker { pub cursor: u64 = 0, pub filter: str = "" }
+
+/// What a key did to the list.
+@derive(Copy, Eq, Show)
+pub enum Picked {
+    Moved
+    /// The search changed, or was cleared.
+    Searched
+    Chosen
+    Left
+}
+
+pub fn Picker.type_in(mut p: Picker, text: str) {
+    p.filter.push(one_line(text))
+    p.cursor = 0
+}
+
+/// `rows` is how many rows the search leaves.
+pub fn Picker.press(mut p: Picker, ev: terminal.Event, rows: u64) -> Picked {
+    if is_plain(ev, terminal.KEY_ENTER) { return .Chosen }
+    if is_plain(ev, terminal.KEY_UP) { p.cursor = p.cursor.saturating_sub(1); return .Moved }
+    if is_plain(ev, terminal.KEY_DOWN) {
+        if p.cursor + 1 < rows { p.cursor += 1 }
+        return .Moved
+    }
+    if is_plain(ev, terminal.KEY_ESCAPE) {
+        if p.filter.is_empty() { return .Left }
+        p.filter = ""
+        p.cursor = 0
+        return .Searched
+    }
+    if is_plain(ev, terminal.KEY_BACKSPACE) {
+        let end = p.filter.len().saturating_sub(1)
+        while !p.filter.is_char_boundary(end) { end -= 1 }
+        p.filter = p.filter[0..end].clone()
+        p.cursor = 0
+        return .Searched
+    }
+    if typed(ev) is .Some(text) {
+        p.filter.push(text)
+        p.cursor = 0
+        return .Searched
+    }
+    .Moved
+}
+
+// ---- Keys ------------------------------------------------------------------
+
+pub fn is_ctrl(ev: terminal.Event, letter: u32) -> bool {
+    tui.matches_chord(tui.chord(letter, terminal.MOD_CTRL), ev)
+}
+
+pub fn is_plain(ev: terminal.Event, code: u32) -> bool {
+    tui.matches_chord(tui.chord(code, 0), ev)
+}
+
+/// The character that a key types, if it types one.
+pub fn typed(ev: terminal.Event) -> Option<str> {
+    if ev is .Key { code, mods, .. } {
+        let printable = code >= 32 && code != 127 && code < 0xE000 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
+        if printable && !terminal.is_term_hazard(code) { return .Some(std.text.from_scalar(code)) }
+    }
+    .None
+}

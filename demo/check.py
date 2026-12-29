@@ -5,6 +5,7 @@
 
 It reads the screen the way a terminal would, so it checks what a person sees.
 """
+import codecs
 import fcntl
 import os
 import pty
@@ -24,7 +25,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from host import Host  # noqa: E402
 
 WAIT = 15
-UP, DOWN, ESCAPE, CTRL = "\x1b[A", "\x1b[B", "\x1b", lambda letter: chr(ord(letter) - 96)
+UP, DOWN, ESCAPE, TAB, SHIFT_TAB, PAGE_UP = "\x1b[A", "\x1b[B", "\x1b", "\t", "\x1b[Z", "\x1b[5~"
+CTRL = lambda letter: chr(ord(letter) - 96)  # noqa: E731
 SEQUENCE = re.compile(r"\x1b\[([?<>=]?)([\d;:]*)[ -/]*([@-~])|\x1b[\]P_^X].*?(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[^\[\]P_^X()]|([^\x1b])", re.S)
 
 
@@ -32,8 +34,17 @@ class Mirror:
     """The program, and the screen it draws."""
 
     def __init__(self, program, *args, cols=120, rows=40, **env):
-        self.cols, self.rows = cols, rows
+        self.cols, self.rows, self.margins = cols, rows, (0, rows - 1)
+        # No check may open a real browser, so the programs that do it only write down the address here.
+        self.folder = tempfile.TemporaryDirectory()
+        self.opened = Path(self.folder.name, "opened")
+        for name in ("osascript", "xdg-open"):
+            script(self.folder.name, name, f'{{ echo "$@"; cat; }} >> {self.opened}')
+        env = {"SSH_CONNECTION": "", "DISPLAY": ":0", **env}
+        env["PATH"] = f"{self.folder.name}:{env.get('PATH', os.environ['PATH'])}"
         self.cells, self.at, self.rest, self.status = {}, [0, 0], "", None
+        # A character can arrive in two parts.
+        self.decoder = codecs.getincrementaldecoder("utf-8")("ignore")
         self.pid, self.terminal = pty.fork()
         if self.pid == 0:
             try:
@@ -50,7 +61,7 @@ class Mirror:
             data = os.read(self.terminal, 65536)
         except OSError:  # Linux says this when the program has ended.
             return False
-        self.draw(self.rest + data.decode("utf-8", "ignore"))
+        self.draw(self.rest + self.decoder.decode(data))
         return bool(data)
 
     def draw(self, text):
@@ -61,10 +72,18 @@ class Mirror:
         for private, numbers, final, char in SEQUENCE.findall(text if whole else text[:cut]):
             n = [int(p or 0) for p in re.split("[;:]", numbers)] if numbers else [0]
             step = max(n[0], 1)
+            if not char or char < " ":
+                # After the last column, the cursor stays on it until the next character.
+                self.at[1] = min(self.at[1], self.cols - 1)
             if char == "\r":
                 self.at[1] = 0
+            elif char == "\b":
+                self.at[1] = max(self.at[1] - 1, 0)
             elif char == "\n":
-                self.at[0] += 1
+                if self.at[0] == self.margins[1]:
+                    self.scroll(1)
+                else:
+                    self.at[0] += 1
             elif char and char >= " ":
                 self.put(char)
             elif private or not final:
@@ -78,6 +97,10 @@ class Mirror:
                 self.at[1] = step - 1
             elif final == "d":
                 self.at[0] = step - 1
+            elif final == "r":
+                self.margins, self.at = (step - 1, (n[1] if len(n) > 1 and n[1] else self.rows) - 1), [0, 0]
+            elif final in "ST":
+                self.scroll(step if final == "S" else -step)
             elif final == "b":
                 for _ in range(step):
                     self.put(self.last)
@@ -87,6 +110,11 @@ class Mirror:
                 end = self.cols if final == "K" else self.at[1] + step
                 for col in range(self.at[1], end):
                     self.cells.pop((self.at[0], col), None)
+
+    def scroll(self, lines):
+        top, bottom = self.margins
+        moved = {(r - lines, c): char for (r, c), char in self.cells.items() if top <= r <= bottom and top <= r - lines <= bottom}
+        self.cells = {**{k: v for k, v in self.cells.items() if not top <= k[0] <= bottom}, **moved}
 
     def put(self, char):
         self.last = char
@@ -119,6 +147,12 @@ class Mirror:
     def loses(self, text):
         self.until(f"still shows {text!r}", lambda: text not in self.screen())
 
+    def settles(self):
+        """Outlasts the moment in which a new request ignores Enter. Reads on, or the program couldn't draw."""
+        end = time.time() + 0.7
+        while time.time() < end:
+            self.read()
+
     def press(self, *keys):
         for key in keys:
             os.write(self.terminal, key.encode())
@@ -147,6 +181,21 @@ class Mirror:
         os.close(self.terminal)
         if self.status is None:
             os.waitpid(self.pid, 0)
+        self.folder.cleanup()
+
+
+def script(folder, name, text):
+    """Puts a shell script of that name in the folder."""
+    file = Path(folder, name)
+    file.write_text(f"#!/bin/sh\n{text}\n")
+    file.chmod(0o755)
+
+
+def soon(what, test):
+    end = time.time() + WAIT
+    while not test():
+        assert time.time() < end, what
+        time.sleep(0.02)
 
 
 def serve(**options):
@@ -179,10 +228,9 @@ def works_on_a_phone(program):
         mirror.sees("It reads the clock twice.")
         mirror.press(CTRL("b"), "export", "\r")
         mirror.sees("The output is identical")
-        mirror.press(CTRL("o"))
-        mirror.sees("Loaded older messages")
+        # Older messages load at the top.
         for _ in range(8):
-            mirror.press("\x1b[5~")
+            mirror.press(PAGE_UP)
         mirror.sees("Which jobs run at night?")
         mirror.quits()
 
@@ -215,6 +263,151 @@ def only_watches(program):
     assert not host.prompts and not host.cancels
 
 
+def goes_through_prompts(program):
+    host = serve()
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("● live", "The output is identical")
+        mirror.press("Any news?", "\r")
+        mirror.sees("You said: Any news?", "● live")
+        mirror.press("draft", UP)
+        mirror.sees("│ Any news?")
+        mirror.press(UP)
+        mirror.sees("│ The nightly export takes 6 minutes.")
+        mirror.press(DOWN, DOWN)
+        mirror.sees("│ draft")
+        mirror.quits()
+
+
+def starts_sessions(program):
+    host = serve()
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("The output is identical")
+        mirror.press(CTRL("n"))
+        mirror.sees("A fresh session", "▌  New session")
+        mirror.press("First words", "\r")
+        mirror.sees("You said: First words", "● live")
+        key, mode, text = host.prompts[0]
+        assert key.startswith("session-") and (mode, text) == ("queue", "First words")
+        mirror.quits()
+    host.sessions.clear()
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("No sessions yet")
+        mirror.press("Begin", "\r")
+        mirror.sees("You said: Begin")
+        assert len(host.sessions) == 1
+        mirror.quits()
+
+
+def changes_permissions_and_goals(program):
+    host = serve()
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("◈ Workspace Write", "GOAL  Export 2 million rows", "round 3 of 256")
+        mirror.press(SHIFT_TAB, UP, "\r")
+        mirror.sees("◇ Read Only")
+        mirror.loses("Looks around")
+        mirror.press(SHIFT_TAB, DOWN, DOWN, "\r")
+        mirror.sees("Give DSH full access?")
+        mirror.press("\r")
+        mirror.sees("◇ Read Only")
+        assert host.sessions["export-1"].values["permissions"] == {"currentValue": "read-only"}
+        mirror.press(CTRL("p"), "pause", "\r")
+        mirror.sees("paused")
+        mirror.press("/goal clear", "\r")
+        mirror.loses("GOAL")
+        mirror.press("/home/sam is my folder", "\r")
+        mirror.sees("You said: /home/sam is my folder")
+        mirror.quits()
+
+
+def answers_dsh(program):
+    host = serve(busy=True)
+    session = host.sessions["export-1"]
+    host.ask_permission(session)
+    # A mirror that starts later is asked as well, and the first answer counts for all.
+    with Mirror(program, "--url", host.url) as first, Mirror(program, "--url", host.url, cols=54, rows=30) as second:
+        for mirror in (first, second):
+            mirror.sees("needs you", "DSH wants to run bash", "$ go test", "› Allow once")
+        first.settles()
+        first.press("\r")
+        first.loses("Allow once")
+        second.loses("Allow once")
+        assert host.answers == [{"kind": "result", "value": "allowed-once"}]
+        host.ask(session, "user-questions/request", {"questions": [
+            {"id": "q1", "question": "Which database?", "header": "Database", "options": [{"label": "Postgres"}, {"label": "SQLite"}]},
+            {"id": "q2", "question": "Anything else?"}]})
+        first.sees("Database", "1 of 2", "Which database?")
+        first.settles()
+        first.press(DOWN, "\r")
+        first.sees("Anything else?")
+        first.press("Keep it small", "\r")
+        first.loses("Anything else?")
+        assert host.answers[1]["value"] == {"answers": [{"id": "q1", "selected": ["SQLite"]}, {"id": "q2", "selected": [], "custom": "Keep it small"}]}
+        host.ask_permission(host.sessions["billing-3"])
+        first.sees("“Rename the billing tables” waits for your answer", "◆ Rename the billing tables")
+        first.quits()
+        second.quits()
+    # One that only watches never says that it can answer.
+    soon("a mirror that quit is still asked", lambda: not host.answerers)
+    with Mirror(program, "--read-only", "--url", host.url) as mirror:
+        mirror.sees("● live", "Watching only")
+        assert not host.answerers
+        mirror.quits()
+
+
+def allows_and_stops_a_command(program):
+    host = serve()
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("● live", "The output is identical")
+        mirror.press("All 2M rows?", "\r")
+        mirror.sees("DSH wants to run bash")
+        mirror.press(CTRL("c"))
+        mirror.loses("Allow once")
+        mirror.sees("Turn ended", "● live")
+        mirror.press("Now all 2M rows?", "\r")
+        mirror.sees("DSH wants to run bash")
+        mirror.settles()
+        mirror.press("\r")
+        mirror.sees("so I removed it", "reached", "4/4")
+        mirror.quits()
+
+
+def waits_for_slow_commands(program):
+    """A slow command holds up the prompts behind it, and nothing else."""
+    host = serve()
+    host.compacting = 2.5
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("● live", "The output is identical")
+        mirror.press(CTRL("p"), "compact", "\r")
+        mirror.sees("DSH is compacting")
+        mirror.press("After that", "\r")
+        mirror.sees("sending…")
+        host.ask_permission(host.sessions["export-1"])
+        mirror.sees("Allow once")
+        mirror.settles()
+        mirror.press("\r")
+        mirror.loses("Allow once")
+        assert host.answers and not host.prompts, "the answer waited for the command"
+        mirror.sees("Compacted 11 history items", "You said: After that")
+        mirror.quits()
+
+
+def opens_the_browser(program):
+    host = serve()
+    with Mirror(program, "--url", host.url) as mirror:
+        mirror.sees("● live")
+        mirror.press(CTRL("o"))
+        mirror.sees("Opening DSH in your browser")
+        soon("no browser opened", lambda: mirror.opened.exists() and host.url in mirror.opened.read_text())
+        assert "demo-token" not in mirror.screen()
+        mirror.quits()
+    with Mirror(program, "--url", host.url, SSH_CONNECTION="1.2.3.4 5 6.7.8.9 22") as mirror:
+        mirror.sees("● live")
+        mirror.press(CTRL("o"))
+        mirror.sees("on another computer", "Ctrl+L copies")
+        assert not mirror.opened.exists()
+        mirror.quits()
+
+
 def survives_trouble(program):
     host = serve()
     with Mirror(program, "--url", host.url.replace("demo", "old")) as mirror:
@@ -229,11 +422,9 @@ def survives_trouble(program):
         mirror.quits()
 
 
-def fake_npx(folder, script):
-    """A PATH on which npx is `script`, so that nothing is downloaded."""
-    npx = Path(folder, "npx")
-    npx.write_text(f"#!/bin/sh\n{script}\n")
-    npx.chmod(0o755)
+def fake_npx(folder, text):
+    """A PATH on which npx is the script `text`, so that nothing is downloaded."""
+    script(folder, "npx", text)
     return f"{folder}:/usr/bin:/bin"
 
 
@@ -267,7 +458,9 @@ def starts_and_stops_dsh(program):
             mirror.quits()
 
 
-CHECKS = [shows_a_session, works_on_a_phone, steers_and_stops, only_watches, survives_trouble, starts_and_stops_dsh]
+CHECKS = [shows_a_session, works_on_a_phone, steers_and_stops, only_watches, goes_through_prompts, starts_sessions,
+          changes_permissions_and_goals, answers_dsh, allows_and_stops_a_command,
+          waits_for_slow_commands, opens_the_browser, survives_trouble, starts_and_stops_dsh]
 
 
 def run(check, program):

@@ -1,0 +1,187 @@
+/// Everything a person can ask for by name, in one table. The keys, the menu and the help all read it.
+namespace dsh_mirror
+
+@derive(Copy, Eq, Show)
+pub enum Action {
+    NewSession
+    Sessions
+    Permissions
+    Web
+    CopyAnswer
+    SetGoal
+    PauseGoal
+    ResumeGoal
+    ClearGoal
+    Stop
+    Mode
+    Compact
+    Tools
+    Reasoning
+    Older
+    End
+    Refresh
+    CopyAddress
+    Quit
+    Menu
+    Help
+}
+
+pub struct Entry {
+    pub action: Action
+    pub title: str
+    /// The key as people read it, or "".
+    pub keys: str = ""
+    /// The letter that does it together with Ctrl, or 0.
+    pub letter: u32 = 0
+}
+
+/// In the order of the menu.
+pub const ENTRIES: [Entry; 21] = [
+    Entry { action: .NewSession, title: "Start a new session", keys: "Ctrl+N", letter: 'n' },
+    Entry { action: .Sessions, title: "Find a session", keys: "Ctrl+B", letter: 'b' },
+    Entry { action: .Permissions, title: "Change what DSH may do", keys: "Shift+Tab" },
+    Entry { action: .Web, title: "Open DSH in the browser", keys: "Ctrl+O", letter: 'o' },
+    Entry { action: .CopyAnswer, title: "Copy the last answer" },
+    Entry { action: .SetGoal, title: "Set a goal" },
+    Entry { action: .PauseGoal, title: "Pause the goal" },
+    Entry { action: .ResumeGoal, title: "Resume the goal" },
+    Entry { action: .ClearGoal, title: "Clear the goal" },
+    Entry { action: .Stop, title: "Stop the turn", keys: "Ctrl+C" },
+    Entry { action: .Mode, title: "Queue prompts, or steer the turn", keys: "Ctrl+S", letter: 's' },
+    Entry { action: .Compact, title: "Compact the context" },
+    Entry { action: .Tools, title: "Open or close tool calls", keys: "Ctrl+E", letter: 'e' },
+    Entry { action: .Reasoning, title: "Show or hide reasoning", keys: "Ctrl+T", letter: 't' },
+    Entry { action: .Older, title: "Load older messages" },
+    Entry { action: .End, title: "Jump to the end", keys: "Ctrl+G", letter: 'g' },
+    Entry { action: .Refresh, title: "Refresh the list and the session", keys: "Ctrl+R", letter: 'r' },
+    Entry { action: .CopyAddress, title: "Copy DSH's address", keys: "Ctrl+L", letter: 'l' },
+    Entry { action: .Quit, title: "Quit" },
+    Entry { action: .Menu, title: "Find a command", keys: "Ctrl+P", letter: 'p' },
+    Entry { action: .Help, title: "Show the keys", keys: "F1" },
+]
+
+/// Whether the menu should offer it now.
+pub fn App.offers(a: App, action: Action) -> bool {
+    let live = a.link is .Live
+    let writes = live && !a.open.is_empty() && !a.read_only()
+    match action {
+        .NewSession => live && !a.watch_only
+        .Permissions | .SetGoal | .Compact => writes
+        .PauseGoal => writes && a.goal_is([.Active])
+        .ResumeGoal => writes && a.goal_is([.Paused, .Blocked])
+        .ClearGoal => writes && a.goal_is([.Active, .Paused, .Blocked, .Complete])
+        .Stop => writes && a.timeline.running
+        .Mode => writes
+        .CopyAnswer => !a.last_answer().is_empty()
+        .Older => live && a.timeline.has_more
+        .Web | .CopyAddress => !a.base.is_empty()
+        .Menu => false
+        _ => true
+    }
+}
+
+priv fn App.goal_is(a: App, phases: Vec<GoalPhase>) -> bool {
+    match a.timeline.goal { .Some(goal) => phases.contains(goal.phase), .None => false }
+}
+
+priv fn App.last_answer(a: App) -> str {
+    let out = ""
+    for item in a.timeline.items { if item.kind is .Answer && !item.text.is_empty() { out = item.text.clone() } }
+    out
+}
+
+/// The entries that the menu shows, best match first.
+pub fn App.menu_entries(a: App) -> Vec<Entry> {
+    let offered: Vec<Entry> = []
+    let specs: Vec<tui.CommandSpec> = []
+    for entry in ENTRIES {
+        if !a.offers(entry.action) { continue }
+        specs.push(tui.CommandSpec { id: 0, title: entry.title.clone(), hint: "", shortcut: "", group: "" })
+        offered.push(entry.clone())
+    }
+    let found: Vec<u64> = []
+    tui.filter_commands(specs, a.menu.filter.trim(), mut found)
+    found.map { i => offered[i].clone() }
+}
+
+pub fn App.run(mut a: App, action: Action) -> tui.Action {
+    let was = a.panel
+    a.panel = .None
+    match action {
+        .NewSession => a.start_session(false)
+        .Sessions => { if !(was is .Sessions) { a.browse() } }
+        .Permissions => a.ask_permission()
+        .Web => a.open_web()
+        .CopyAddress => a.copy_address()
+        .CopyAnswer => {
+            a.outbox.push(.Copy { text: a.last_answer() })
+            a.notice = "Copied the last answer"
+        }
+        .SetGoal => {
+            let draft = a.input.text()
+            if !draft.starts_with("/goal") { a.input.set_text("/goal ${draft.trim_start()}") }
+            a.notice = "Say what DSH should reach, then press Enter"
+        }
+        .PauseGoal => a.command("/goal pause")
+        .ResumeGoal => a.command("/goal resume")
+        .ClearGoal => a.command("/goal clear")
+        .Compact => {
+            a.command("/compact")
+            a.notice = "DSH is compacting the context. That can take a minute."
+        }
+        .Stop => return a.interrupt()
+        .Mode => {
+            a.mode = if a.mode is .Queue { .Steer } else { .Queue }
+            a.notice = if a.mode is .Queue { "Prompts now wait for the running turn to end" } else { "Prompts now steer the running turn" }
+        }
+        .Tools => { a.shown = Shown { tools: !a.shown.tools, ..a.shown } }
+        .Reasoning => { a.shown = Shown { reasoning: !a.shown.reasoning, ..a.shown } }
+        .Older => a.read_older()
+        .End => { a.scroll = 0 }
+        .Refresh => a.reload()
+        .Menu => {
+            if !(was is .Menu) { a.panel = .Menu }
+            a.menu = Picker {}
+        }
+        .Quit => return .Quit
+        .Help => { a.panel = .Help }
+    }
+    .Redraw
+}
+
+priv fn App.open_web(mut a: App) {
+    if a.base.is_empty() { a.notice = "DSH has no address yet"; return }
+    if !a.no_browser.is_empty() { a.notice = "${a.no_browser}. Ctrl+L copies the address instead."; return }
+    a.outbox.push(.OpenWeb { url: a.address.clone() })
+    a.notice = "Opening DSH in your browser"
+}
+
+priv fn App.copy_address(mut a: App) {
+    if a.base.is_empty() { a.notice = "DSH has no address yet"; return }
+    a.outbox.push(.Copy { text: a.address.clone() })
+    a.notice = "Copied DSH's address. It holds the token, so paste it only into your own browser."
+}
+
+// ---- Permissions -----------------------------------------------------------
+
+/// Opens the menu of permissions, on the ones the session has.
+priv fn App.ask_permission(mut a: App) {
+    if a.explain_refusal("change permissions") { return }
+    a.panel = .Permissions
+    a.menu = Picker {}
+    for i in 0..PRESETS.len { if PRESETS[i].value == a.timeline.permission { a.menu.cursor = i } }
+}
+
+/// Full access takes a second yes, because DSH won't ask again.
+pub fn App.choose_permission(mut a: App, row: u64) {
+    if a.panel is .Permissions && PRESETS[row].value == FULL_ACCESS && a.timeline.permission != FULL_ACCESS {
+        a.panel = .FullAccess
+        a.menu = Picker {}
+        return
+    }
+    a.panel = .None
+    let value = PRESETS[row].value.clone()
+    if value == a.timeline.permission { return }
+    a.command(permission_line(value))
+    a.changing = value
+}

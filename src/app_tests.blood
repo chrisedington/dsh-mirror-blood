@@ -113,7 +113,7 @@ test "App ignores frames of a session that is no longer open" {
     let _ = press(mut a, terminal.KEY_DOWN, 0)
     let _ = press(mut a, terminal.KEY_DOWN, 0)
     let _ = press(mut a, terminal.KEY_ENTER, 0)
-    assert a.open == "other" && !a.browsing
+    assert a.open == "other" && a.panel is .None
     assert a.receive(.Frame { session: "main", json: SNAPSHOT }) is .None
     assert !a.timeline.loaded
 }
@@ -199,21 +199,21 @@ test "typing in the session list finds sessions, subagents included" {
     // Without a filter, only the open session's own subagents are listed.
     assert a.rows() == [1, 2]
     type_text(mut a, "KI")
-    assert a.filter == "KI" && a.rows() == [0]
+    assert a.finder.filter == "KI" && a.rows() == [0]
     let _ = press(mut a, terminal.KEY_BACKSPACE, 0)
     let _ = press(mut a, terminal.KEY_BACKSPACE, 0)
     let _ = press(mut a, terminal.KEY_BACKSPACE, 0)
-    assert a.filter.is_empty()
+    assert a.finder.filter.is_empty()
     type_text(mut a, "zzz")
     assert a.rows().is_empty()
     let _ = press(mut a, terminal.KEY_ENTER, 0)
     assert a.open == "other"
     // Esc clears the search first, and then closes the list.
     let _ = press(mut a, terminal.KEY_ESCAPE, 0)
-    assert a.browsing && a.filter.is_empty()
+    assert a.panel is .Sessions && a.finder.filter.is_empty()
     type_text(mut a, "kid")
     let _ = press(mut a, terminal.KEY_ENTER, 0)
-    assert a.open == "kid" && !a.browsing && a.input.is_empty()
+    assert a.open == "kid" && a.panel is .None && a.input.is_empty()
 }
 
 test "a paste goes to the search while that has the keyboard" {
@@ -223,7 +223,7 @@ test "a paste goes to the search while that has the keyboard" {
     let paste = terminal.Event.Paste { span: std.bytes.Span { off: 0, len: text.len().to_u32() } }
     let _ = press(mut a, 'b', terminal.MOD_CTRL)
     let _ = a.handle(paste, bytes.view_of())
-    assert a.filter == "Ki d" && a.input.is_empty()
+    assert a.finder.filter == "Ki d" && a.input.is_empty()
     let _ = press(mut a, 'b', terminal.MOD_CTRL)
     let _ = a.handle(paste, bytes.view_of())
     assert a.input.text() == text
@@ -234,8 +234,8 @@ test "older messages load once, at the top, without moving the text" {
     a.lay_out(40, 4)
     a.scroll = a.lines.len() - 4
     let top = a.lines[a.lines.len() - a.scroll - 4].clone()
-    let _ = press(mut a, 'o', terminal.MOD_CTRL)
-    let _ = press(mut a, 'o', terminal.MOD_CTRL)
+    let _ = a.run(.Older)
+    let _ = a.run(.Older)
     assert orders(mut a) == [.Older { cookie: "c=1", session: "main", parent: "", before: 1 }]
     let _ = a.receive(.Older { session: "main", page: OLDER, why: "" })
     assert !a.reading_older && !a.timeline.has_more && a.notice.contains("Loaded")
@@ -243,18 +243,19 @@ test "older messages load once, at the top, without moving the text" {
     a.lay_out(40, 4)
     assert a.lines[a.lines.len() - a.scroll - 4] == top
     // There is no more, so there is nothing to ask for.
-    let _ = press(mut a, 'o', terminal.MOD_CTRL)
-    assert orders(mut a).is_empty() && a.notice.contains("whole session")
+    let _ = a.run(.Older)
+    assert orders(mut a).is_empty() && !a.offers(.Older)
 }
 
 test "a page that didn't load can be asked for again" {
     let a = opened()
-    let _ = press(mut a, 'o', terminal.MOD_CTRL)
+    let _ = a.run(.Older)
     let _ = orders(mut a)
     let _ = a.receive(.Older { session: "main", page: "", why: "Too busy" })
     assert a.notice.contains("Too busy") && a.timeline.has_more
-    let _ = press(mut a, 'o', terminal.MOD_CTRL)
-    assert orders(mut a).len() == 1
+    // Scrolling to the top asks as well.
+    let _ = press(mut a, terminal.KEY_PAGE_UP, 0)
+    assert orders(mut a)[0] is .Older { before: 1, .. }
 }
 
 test "the app waits for the DSH it starts, and stays down when that one ends" {
@@ -270,11 +271,16 @@ test "the app waits for the DSH it starts, and stays down when that one ends" {
     assert a.link is .Failed && a.why == "It ended"
 }
 
-test "the address with the token only leaves through the clipboard" {
+test "the address with the token only leaves through the clipboard and the browser" {
     let a = opened()
     let _ = press(mut a, 'l', terminal.MOD_CTRL)
-    assert orders(mut a) == [.CopyAddress { url: "http://h/?token=secret" }]
+    assert orders(mut a) == [.Copy { text: "http://h/?token=secret" }]
     assert !a.notice.contains("secret") && !a.base.contains("secret")
+    let _ = press(mut a, 'o', terminal.MOD_CTRL)
+    assert orders(mut a) == [.OpenWeb { url: "http://h/?token=secret" }] && !a.notice.contains("secret")
+    a.no_browser = "This terminal is on another computer"
+    let _ = press(mut a, 'o', terminal.MOD_CTRL)
+    assert orders(mut a).is_empty() && a.notice.contains("another computer") && a.notice.contains("Ctrl+L")
 }
 
 test "read_command starts a DSH unless it gets an address" {

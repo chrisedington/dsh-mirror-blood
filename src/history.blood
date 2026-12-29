@@ -1,0 +1,52 @@
+/// Earlier prompts, which Up brings back into the prompt box.
+namespace dsh_mirror
+
+/// A walk through earlier prompts. It starts over by itself once the box holds something else.
+pub struct History {
+    /// Oldest first.
+    priv prompts: Vec<str>
+    /// The prompt in the box. Past the last one, the box holds the draft.
+    priv at: u64
+    /// What was in the box before the walk.
+    priv draft: str
+}
+
+pub fn History.new() -> History { History { prompts: [], at: 0, draft: "" } }
+
+/// The box still holds the prompt that this walk put there.
+priv fn History.is_at(h: History, text: str) -> bool { h.at < h.prompts.len() && h.prompts[h.at] == text }
+
+/// The prompt before the one in the box, or `None` at the oldest. `text` is what the box holds now, and
+/// `prompts` are the ones to walk through if this is the first step.
+pub fn History.back(mut h: History, text: str, prompts: Vec<str>) -> Option<str> {
+    if !h.is_at(text) {
+        h.prompts = prompts.clone()
+        h.at = prompts.len()
+        h.draft = text.clone()
+    }
+    if h.at == 0 { return .None }
+    h.at -= 1
+    .Some(h.prompts[h.at].clone())
+}
+
+/// The prompt after the one in the box, and the draft after the newest. `None` if the box holds neither.
+pub fn History.forward(mut h: History, text: str) -> Option<str> {
+    if !h.is_at(text) { return .None }
+    h.at += 1
+    .Some(if h.at < h.prompts.len() { h.prompts[h.at].clone() } else { h.draft.clone() })
+}
+
+/// What Up walks through: the prompts sent from here, and then the open session's own, because those are
+/// the likeliest. A prompt that comes back keeps only its last place.
+pub fn past_prompts(sent: Vec<str>, items: Vec<Item>) -> Vec<str> {
+    let all = sent.clone()
+    for item in items { if item.kind is .Prompt && item.title == YOU { all.push(item.text.clone()) } }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for back in 0..all.len() {
+        let text = all[all.len() - 1 - back]
+        if !text.trim().is_empty() && seen.insert(text.clone()) { out.push(text.clone()) }
+    }
+    out.reverse()
+    out
+}

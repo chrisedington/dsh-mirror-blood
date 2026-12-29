@@ -1,0 +1,29 @@
+/// What DSH may do in a session without asking.
+namespace dsh_mirror
+
+pub struct Preset {
+    /// DSH's own name for it.
+    pub value: str
+    pub name: str
+    pub what: str
+    pub mark: str
+    pub tone: Tone
+}
+
+/// The one that needs a second look.
+pub const FULL_ACCESS: str = "danger-full-access"
+
+pub const PRESETS: [Preset; 3] = [
+    Preset { value: "read-only", name: "Read Only", what: "Looks around. Asks before any change.", mark: "◇", tone: .Link },
+    Preset { value: "workspace-write", name: "Workspace Write", what: "Changes the project. Asks for the rest.", mark: "◈", tone: .Good },
+    Preset { value: FULL_ACCESS, name: "Full Access", what: "Runs anything, anywhere. Never asks.", mark: "◆", tone: .Bad },
+]
+
+/// How to show the permissions `value`. DSH has a few that can't be chosen here, such as `custom`.
+pub fn preset(value: str) -> Preset {
+    for p in PRESETS { if p.value == value { return p.clone() } }
+    Preset { value: value.clone(), name: friendly(one_line(value)), what: "", mark: "◇", tone: .Quiet }
+}
+
+/// The line that asks DSH for them.
+pub fn permission_line(value: str) -> str { "/permission $value" }

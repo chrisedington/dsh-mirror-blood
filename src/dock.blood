@@ -1,0 +1,227 @@
+/// What stands around the prompt: the goal and DSH's requests above it, permissions and keys below it.
+namespace dsh_mirror
+
+/// Below this height, the goal gives its row to the transcript.
+const GOAL_FROM_ROWS: u64 = 14
+/// Longer reasons and questions than this are cut. DSH's page has them in full.
+const MAX_ASK_TEXT: u64 = 8
+
+pub fn shows_goal(a: App, rows: u64) -> bool { rows >= GOAL_FROM_ROWS && (a.timeline.goal is .Some(_)) }
+
+/// One row that says what DSH works towards, and how far it is.
+pub fn goal_bar(a: App, mut v: tui.View<Msg>, cols: u64) {
+    let .Some(goal) = a.timeline.goal else { return }
+    let th = v.theme()
+    let (mark, word, tone) = goal.phase.look()
+    let color = tone_color(th, tone)
+    let turning = goal.phase is .Active && a.timeline.running && a.link is .Live
+    // The words give way to the goal itself where there is little room.
+    let side = if cols >= 70 { goal.progress() } else { "" }
+    let side_cols = ui.tokens.str_width_with(side, v.width_method)
+    if side_cols > cols / 3 { side = ui.tokens.fit(side, cols / 3, .Right); side_cols = ui.tokens.str_width_with(side, v.width_method) }
+    let taken = 13 + word.len() + (if side.is_empty() { 0 } else { side_cols + 3 })
+    v.row_keyed("goal", width: .Fill, height: .fixed(1), padding: .x(1), background: th.raised) { mut v =>
+        v.text(if turning { spinner(v.now()) } else { mark }, foreground: color, bold: true)
+        v.text(" GOAL  ", foreground: th.quiet.foreground, bold: true)
+        v.text(ui.tokens.fit(one_line(goal.text), cols.saturating_sub(taken), .Right), foreground: if goal.phase is .Complete { th.quiet.foreground } else { th.title.foreground })
+        v.spacer(.Fill, .fixed(1))
+        if !side.is_empty() { v.text("$side   ", foreground: if goal.why.is_empty() { th.faint.foreground } else { th.warn.foreground }) }
+        v.text(word, foreground: color)
+    }
+}
+
+// ---- What DSH asks ---------------------------------------------------------
+
+/// The request on the screen, laid out for a box of `width` cells.
+pub struct AskCard {
+    pub title: str
+    /// On the right: who asks, which question this is, or how many requests wait.
+    pub side: str
+    pub text: Vec<Line>
+    pub choices: Vec<(str, str)>
+    /// The width of the longest choice.
+    pub label_cols: u64
+    /// The first choice on the screen, and how many there is room for.
+    pub first: u64
+    pub shown: u64
+    /// What a choice means goes below it, because it doesn't fit beside it.
+    pub tall: bool
+}
+
+/// The rows a card takes, with its border and its title.
+pub fn AskCard.rows(c: AskCard) -> u64 { 3 + c.text.len() + (if c.shown == 0 { 0 } else { 1 + c.shown * (if c.tall { 2 } else { 1 }) }) }
+
+/// Adds what the tool will do, on at most `max` lines but at least two. Nobody should allow a command without
+/// knowing that a part of it is missing.
+priv fn push_command(mut out: Vec<Line>, command: str, width: u64, max: u64) {
+    let all: Vec<Line> = []
+    push_text(mut all, command, width, Look { tone: .Code }, Line {}, std.u64.MAX)
+    all[0].mark = "$$"
+    let fits = all.len() <= max
+    let kept = if fits { all.len() } else { std.num.max(max, 2) - 1 }
+    for i in 0..kept { out.push(all[i].clone()) }
+    if !fits { push_warning(mut out, "${all.len() - kept} more lines. Ctrl+O shows them.", width) }
+}
+
+priv fn push_warning(mut out: Vec<Line>, text: str, width: u64) {
+    let at = out.len()
+    push_text(mut out, text, width, Look { tone: .Warn }, Line { mark_tone: .Warn }, 3)
+    out[at].mark = "▲"
+}
+
+pub fn ask_card(a: App, width: u64, max_rows: u64) -> Option<AskCard> {
+    let i = a.asked()?
+    let ask = a.asks[i]
+    let q = ask.question()
+    let choices: Vec<(str, str)> = []
+    let label_cols: u64 = 0
+    let widest: u64 = 0
+    for row in 0..q.choices.len() {
+        let c = q.choices[row]
+        let box = if !q.many || c.skips { "" } else if ask.ticked.contains(row) { "☑ " } else { "☐ " }
+        let label = "$box${one_line(c.label)}"
+        let what = one_line(c.what)
+        label_cols = std.num.max(label_cols, ui.tokens.str_width_with(label, .Unicode))
+        widest = std.num.max(widest, ui.tokens.str_width_with(what, .Unicode))
+        choices.push((label, what))
+    }
+    // The border, the title and the row above the choices take four rows.
+    let room = max_rows.saturating_sub(4)
+    let tall = label_cols + widest + 5 > width && choices.len() * 2 + 3 <= room
+    let each: u64 = if tall { 2 } else { 1 }
+    // Every choice counts, but a long list leaves some rows for the question.
+    let text_room = std.num.max(room.saturating_sub(choices.len() * each), 3)
+    let about: Vec<Line> = []
+    push_text(mut about, q.text, width, Look { tone: .Title }, Line {}, if ask.call.is_empty() { std.num.min(text_room, MAX_ASK_TEXT) } else { 2 })
+    let text: Vec<Line> = []
+    if !ask.call.is_empty() {
+        let what = a.timeline.tool_text(ask.call)
+        if !what.is_empty() {
+            push_command(mut text, tool_subject(what), width, text_room.saturating_sub(about.len()))
+        } else if ask.session != a.open {
+            push_warning(mut text, "This is a subagent's. Open it with Ctrl+B to see what it will run.", width)
+        } else {
+            push_warning(mut text, "What it will run isn't on this screen. Ctrl+O shows it in the browser.", width)
+        }
+    }
+    for line in about { text.push(line.clone()) }
+    if !q.detail.is_empty() { push_text(mut text, q.detail, width, Look { tone: .Quiet }, Line {}, std.num.min(text_room.saturating_sub(text.len()), MAX_ASK_TEXT)) }
+    let shown = std.num.min(choices.len(), std.num.max(room.saturating_sub(text.len()) / each, 1))
+    let waiting: u64 = 0
+    for other in a.asks { if other.session == ask.session { waiting += 1 } }
+    let side = if ask.session != a.open { "from ${a.name_of(ask.session)}" } else if ask.questions.len() > 1 { "${std.num.min(ask.answers.len() + 1, ask.questions.len())} of ${ask.questions.len()}" } else if waiting > 1 { "1 of $waiting" } else { "" }
+    .Some(AskCard { title: one_line(q.title), side, text, choices, label_cols, first: (ask.cursor + 1).saturating_sub(shown), shown, tall })
+}
+
+pub fn draw_ask(a: App, card: AskCard, mut v: tui.View<Msg>, cols: u64) {
+    let .Some(i) = a.asked() else { return }
+    let th = v.theme()
+    let sending = a.asks[i].state is .Sending
+    let side = ui.tokens.fit(card.side, cols / 3, .Right)
+    let side_cols = ui.tokens.str_width_with(side, v.width_method)
+    v.col_keyed("ask", width: .Fill, height: .fixed(card.rows().to_u16()), border: .Rounded, border_color: if a.on_ask { th.warn.foreground } else { th.border }, padding: .x(1), clip: true) { mut v =>
+        v.row(width: .Fill, height: .fixed(1)) { mut v =>
+            v.text(if sending { "${spinner(v.now())} " } else { "◆ " }, foreground: th.warn.foreground)
+            v.text(if sending { "Sending your answer" } else { ui.tokens.fit(card.title, cols.saturating_sub(side_cols + 8), .Right) }, foreground: th.title.foreground, bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.text(side, foreground: th.faint.foreground)
+        }
+        for line in card.text { draw_line(line, mut v) }
+        if card.shown > 0 {
+            // Says that there is more when the choices don't all fit.
+            v.text(if card.shown < card.choices.len() { "  ${a.asks[i].cursor + 1} of ${card.choices.len()}" } else { "" }, foreground: th.faint.foreground)
+        }
+        for row in card.first..card.first + card.shown {
+            let (label, what) = card.choices[row].clone()
+            let on = a.on_ask && row == a.asks[i].cursor
+            if card.tall {
+                tall_row(mut v, "choice$row", on, label, if on { .Title } else { .Text }, "", ui.tokens.fit(what, cols.saturating_sub(6), .Right), .PickChoice(row))
+            } else {
+                menu_row(mut v, "choice$row", on, label, card.label_cols, what, cols.saturating_sub(4), .PickChoice(row))
+            }
+        }
+    }
+}
+
+/// A row of a list with what it means below its name.
+pub fn tall_row(mut v: tui.View<Msg>, key: str, on: bool, label: str, tone: Tone, side: str, what: str, move msg: Msg) {
+    let th = v.theme()
+    v.col_keyed(key, width: .Fill, height: .fixed(2), background: if on { th.selected } else { tui.Style {}.background }, hover_background: th.raised) { mut v =>
+        v.row(width: .Fill, height: .fixed(1)) { mut v =>
+            v.text(if on { "› " } else { "  " }, foreground: th.accent.foreground, bold: true)
+            v.text(label, foreground: tone_color(th, tone), bold: true)
+            v.spacer(.Fill, .fixed(1))
+            v.text(side, foreground: th.quiet.foreground)
+        }
+        v.text("  $what", foreground: if on { th.text.foreground } else { th.faint.foreground })
+    }
+    v.on_click(move msg)
+}
+
+/// A row of a list: a marker, a name and what it means. The row under the cursor is lit.
+pub fn menu_row(mut v: tui.View<Msg>, key: str, on: bool, label: str, label_cols: u64, what: str, cols: u64, move msg: Msg) {
+    let th = v.theme()
+    let left = cols.saturating_sub(label_cols + 5)
+    let name = ui.tokens.fit(label, std.num.min(label_cols, cols.saturating_sub(2)), .Right)
+    let gap = " ".repeat(label_cols.saturating_sub(ui.tokens.str_width_with(name, v.width_method)) + 3)
+    v.row_keyed(key, width: .Fill, height: .fixed(1), background: if on { th.selected } else { tui.Style {}.background }, hover_background: th.raised) { mut v =>
+        v.text(if on { "› " } else { "  " }, foreground: th.accent.foreground, bold: true)
+        v.text(name, foreground: if on { th.title.foreground } else { th.text.foreground }, bold: on)
+        if left >= 8 && !what.is_empty() { v.text("$gap${ui.tokens.fit(what, left, .Right)}", foreground: th.faint.foreground) }
+    }
+    v.on_click(move msg)
+}
+
+// ---- The footer ------------------------------------------------------------
+
+/// The keys worth knowing right now, the most useful first.
+priv fn footer_hints(a: App) -> Vec<(str, str)> {
+    if a.panel is .Sessions { return [("↑↓", "move"), ("Enter", "open"), ("Ctrl+N", "new"), ("Esc", "back")] }
+    if a.on_ask {
+        let many = match a.asked() { .Some(i) => a.asks[i].question().many, .None => false }
+        return if many { [("Space", "tick"), ("Enter", "answer"), ("Esc", "later")] } else { [("↑↓", "choose"), ("Enter", "answer"), ("Esc", "later")] }
+    }
+    let out: Vec<(str, str)> = []
+    if a.asked() is .Some(_) { out.push(("Tab", "answer DSH")) }
+    if a.timeline.running && !a.read_only() { out.push(("Ctrl+C", "stop")) }
+    out.push(("Ctrl+P", "commands"))
+    if !a.watch_only { out.push(("Ctrl+N", "new")); out.push(("↑", "history")) }
+    out.push(("Ctrl+B", "sessions"))
+    out.push(("Ctrl+O", "browser"))
+    out.push(("F1", "keys"))
+    out
+}
+
+/// Permissions on the left, and beside them the last notice or else the keys.
+pub fn footer(a: App, mut v: tui.View<Msg>, cols: u64) {
+    let th = v.theme()
+    let trouble = if a.timeline.loaded && (a.link is .Waiting || a.link is .Refused || a.link is .Failed) { one_line(a.why) } else { "" }
+    let say = if a.notice.is_empty() { trouble } else { a.notice.clone() }
+    let used: u64 = 2
+    v.row(width: .Fill, height: .fixed(1), padding: .x(1)) { mut v =>
+        let shown = if a.changing.is_empty() { a.timeline.permission.clone() } else { a.changing.clone() }
+        // A notice gets the whole row where there is little room.
+        if !shown.is_empty() && !(a.link is .Failed) && (say.is_empty() || cols >= SIDEBAR_FROM_COLS) {
+            let p = preset(shown)
+            used += ui.tokens.str_width_with(p.name, v.width_method) + 2
+            v.row_keyed("permission", height: .fixed(1), hover_background: th.raised) { mut v =>
+                v.text(if a.changing.is_empty() { p.mark } else { spinner(v.now()) }, foreground: tone_color(th, p.tone))
+                v.text(" ${p.name}", foreground: tone_color(th, p.tone), bold: true)
+            }
+            v.on_click(.Run(.Permissions))
+        }
+        let gap = if used > 2 { "   " } else { "" }
+        if !say.is_empty() {
+            v.text("$gap${ui.tokens.fit(say, cols.saturating_sub(used + gap.len()), .Right)}", foreground: th.warn.foreground)
+            return
+        }
+        for (key, label) in footer_hints(a) {
+            let cells = gap.len() + ui.tokens.str_width_with(key, .Unicode) + 1 + label.len()
+            if used + cells > cols { break }
+            used += cells
+            v.text("$gap$key", foreground: th.quiet.foreground, bold: true)
+            v.text(" $label", foreground: th.faint.foreground)
+            gap = "   "
+        }
+    }
+}

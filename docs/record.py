@@ -42,6 +42,12 @@ class Stage:
             subprocess.run([*self.tmux, "send-keys", "-t", "m", "-l", char], check=True)
             time.sleep(0.045)
 
+    def sees(self, text):
+        end = time.time() + 30
+        while text not in self.screen():
+            assert time.time() < end, f"never showed {text!r}"
+            time.sleep(0.1)
+
     def close(self):
         subprocess.run([*self.tmux, "kill-server"], check=False)
 
@@ -52,18 +58,24 @@ def act(stage, marks):
     stage.type("Does it hold for all 2M rows?")
     time.sleep(0.4)
     stage.press("Enter")
-    end = time.time() + 30
-    while "I removed it" not in stage.screen() and time.time() < end:
-        time.sleep(0.1)
-    time.sleep(1)
+    stage.sees("Allow once")
+    time.sleep(1.8)
     marks["poster"] = time.time()
-    time.sleep(2.2)
-    stage.press("C-b")
-    time.sleep(0.8)
-    stage.type("flake")
+    stage.press("Enter")
+    stage.sees("I removed it")
+    time.sleep(2.6)
+    stage.press("BTab")
+    time.sleep(1.6)
+    stage.press("Escape")
+    time.sleep(0.4)
+    stage.press("C-p")
+    time.sleep(0.9)
+    stage.type("new")
     time.sleep(0.7)
     stage.press("Enter")
-    time.sleep(3)
+    time.sleep(1.6)
+    stage.press("Up")
+    time.sleep(1.8)
     marks["end"] = time.time()
 
 

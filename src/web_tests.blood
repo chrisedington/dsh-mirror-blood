@@ -1,0 +1,14 @@
+namespace dsh_mirror
+
+test "on a Mac, the address with the token never becomes an argument" {
+    let (cmd, input) = open_command(.MacOs, "http://h/?token=se\"cret\\")
+    assert cmd.program == "osascript" && cmd.args.is_empty()
+    assert input == "open location \"http://h/?token=se%22cret%5C\"\n"
+    let (other, nothing) = open_command(.Linux, "http://h/?token=secret")
+    assert other.program == "xdg-open" && other.args == ["http://h/?token=secret"] && nothing.is_empty()
+}
+
+test "no_browser says why, where there is none" {
+    assert no_browser(.MacOs, false, false).is_empty() && no_browser(.Linux, false, true).is_empty()
+    assert no_browser(.MacOs, true, true).contains("another computer") && no_browser(.Linux, false, false).contains("no desktop")
+}

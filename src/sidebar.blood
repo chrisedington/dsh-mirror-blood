@@ -35,11 +35,13 @@ priv fn short_path(path: str, cols: u64) -> str { ui.tokens.fit(one_line(path), 
 
 pub fn draw_sidebar(a: App, mut v: tui.View<Msg>, width: u64, height: u64, cards: bool) {
     let th = v.theme()
-    let below = if cards { card_rows(a) } else { 0 }
-    let list = std.num.max(height.saturating_sub(below), 4)
+    // The cards only show if they leave some sessions, and otherwise the list has every row.
+    let needed = card_rows(a)
+    let below = if cards && height >= needed + 6 { needed } else { 0 }
+    let list = std.num.max(height - below, 4)
     v.col(width: .fixed(width.to_u16()), height: .Fill, background: th.sunken, clip: true) { mut v =>
         draw_list(a, mut v, width, list)
-        if below > 0 && height >= below + 6 { draw_cards(a, mut v, width - 2) }
+        if below > 0 { draw_cards(a, mut v, width - 2) }
     }
 }
 
@@ -48,13 +50,13 @@ priv fn draw_list(a: App, mut v: tui.View<Msg>, width: u64, height: u64) {
     let beat = spinner(v.now())
     let rows = a.rows()
     let room = height.saturating_sub(3)
-    let first = a.cursor.saturating_sub(room.saturating_sub(1))
+    let first = a.finder.cursor.saturating_sub(room.saturating_sub(1))
     v.col(width: .Fill, height: .fixed(height.to_u16()), clip: true) { mut v =>
         v.text("")
         v.row(width: .Fill, height: .fixed(1), padding: .x(1), gap: 1) { mut v =>
-            if a.browsing {
+            if (a.panel is .Sessions) {
                 v.text("›", foreground: th.accent.foreground, bold: true)
-                v.text(if a.filter.is_empty() { "Type to search" } else { "${a.filter}▏" }, foreground: if a.filter.is_empty() { th.faint.foreground } else { th.title.foreground })
+                v.text(if a.finder.filter.is_empty() { "Type to search" } else { "${a.finder.filter}▏" }, foreground: if a.finder.filter.is_empty() { th.faint.foreground } else { th.title.foreground })
             } else {
                 v.text("SESSIONS", foreground: th.quiet.foreground, bold: true)
             }
@@ -65,7 +67,8 @@ priv fn draw_list(a: App, mut v: tui.View<Msg>, width: u64, height: u64) {
         for i in first..std.num.min(rows.len(), first + room) {
             let s = a.sessions[rows[i]].clone()
             let open = s.id == a.open
-            let on = a.browsing && i == a.cursor
+            let on = (a.panel is .Sessions) && i == a.finder.cursor
+            let asks = a.needs_you(s.id)
             let running = s.running || (open && a.timeline.running)
             let child = !s.parent.is_empty()
             let when = age(a.now, s.updated_at)
@@ -74,7 +77,7 @@ priv fn draw_list(a: App, mut v: tui.View<Msg>, width: u64, height: u64) {
             v.row_keyed(s.id, width: .Fill, height: .fixed(1), background: ground, hover_background: th.raised) { mut v =>
                 v.text(if on || open { "▌" } else { " " }, foreground: th.accent.foreground)
                 if child { v.text("↳ ", foreground: th.faint.foreground) }
-                v.text(if running { beat } else { " " }, foreground: th.accent.foreground)
+                v.text(if asks { "◆" } else if running { beat } else { " " }, foreground: if asks { th.warn.foreground } else { th.accent.foreground })
                 v.text(" ${ui.tokens.fit(session_name(s), cols, .Right)}", foreground: if open || on { th.title.foreground } else { th.quiet.foreground }, bold: open)
                 v.spacer(.Fill, .fixed(1))
                 v.text("$when ", foreground: th.faint.foreground)
@@ -82,7 +85,7 @@ priv fn draw_list(a: App, mut v: tui.View<Msg>, width: u64, height: u64) {
             v.on_click(.OpenSession(s.id))
         }
         if a.listed && rows.is_empty() {
-            v.row(padding: .x(2)) { mut v => v.text(if a.filter.is_empty() { "None yet" } else { "Nothing matches" }, foreground: th.quiet.foreground) }
+            v.row(padding: .x(2)) { mut v => v.text(if !a.finder.filter.is_empty() { "Nothing matches" } else if a.watch_only { "None yet" } else { "None yet. Ctrl+N starts one." }, foreground: th.quiet.foreground) }
         }
     }
 }
@@ -94,7 +97,6 @@ pub fn card_rows(a: App) -> u64 {
     if !a.timeline.loaded { return 0 }
     let rows: u64 = 0
     if !a.timeline.todos.is_empty() { rows += 2 + std.num.min(a.timeline.todos.len(), MAX_TODOS + 1) }
-    if !a.timeline.goal.is_empty() { rows += 4 }
     if a.timeline.context_size > 0 { rows += 3 }
     if !a.timeline.cwd.is_empty() { rows += 3 }
     if rows > 0 { rows + 1 } else { 0 }
@@ -131,16 +133,6 @@ priv fn draw_cards(a: App, mut v: tui.View<Msg>, cols: u64) {
                 }
             }
             if some < t.todos.len() { v.text("  and ${t.todos.len() - some} more", foreground: th.faint.foreground) }
-        }
-        if !t.goal.is_empty() {
-            card_title(mut v, "GOAL", "")
-            let flow = Flow.new()
-            flow.push(one_line(t.goal), Look {})
-            let lines = flow.wrap(cols)
-            for i in 0..std.num.min(lines.len(), 2) {
-                let text = text_of(lines[i])
-                v.text(if i == 1 && lines.len() > 2 { "${ui.tokens.fit(text, cols - 1, .Right).trim_end()}…" } else { text }, foreground: th.text.foreground)
-            }
         }
         if t.context_size > 0 {
             card_title(mut v, "CONTEXT", "${short_count(t.context_used)} of ${short_count(t.context_size)}")

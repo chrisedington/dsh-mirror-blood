@@ -1,0 +1,24 @@
+/// The session's list of things to do.
+namespace dsh_mirror
+
+@derive(Copy, Eq, Show)
+pub enum TodoState { Open, Active, Done }
+
+@derive(Eq, Show)
+pub struct Todo { pub text: str, pub state: TodoState }
+
+priv fn read_todos(list: std.json.DocNode) -> Vec<Todo> {
+    let out: Vec<Todo> = []
+    let at = list.elems()
+    while at.next(list) is .Some(todo) {
+        let text = json_text(todo, "content")
+        if text.is_empty() { continue }
+        let state: TodoState = match json_text(todo, "status") {
+            "completed" => .Done
+            "in_progress" => .Active
+            _ => .Open
+        }
+        out.push(Todo { text, state })
+    }
+    out
+}

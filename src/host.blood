@@ -130,7 +130,7 @@ pub fn run_host(options: HostOptions, stop: std.sync.Channel<u8>, targets: std.s
                         ready = true
                         tell(inbox, waker, .Address { url: url.clone() })
                         // One for each task that waits.
-                        for _ in 0..2 {
+                        for _ in 0..NETWORK_TASKS {
                             let target = Target.parse(url) catch { BadTarget { .. } => break }
                             let _ = targets.send(target)
                         }

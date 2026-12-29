@@ -88,7 +88,7 @@ priv fn write_address(mut w: std.json.Writer, session: str, parent: str) {
 // ---- Unary calls -----------------------------------------------------------
 
 /// The body of `POST api/<method>`. `args` writes the fields of the method's arguments.
-priv fn call_body(rpc_id: str, method: str, args: (mut std.json.Writer) -> ()) -> str {
+pub fn call_body(rpc_id: str, method: str, args: (mut std.json.Writer) -> ()) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("type", "client-request")
@@ -158,6 +158,44 @@ pub fn cancel_body(rpc_id: str, session: str) -> str {
     })
 }
 
+/// Starts a session that works in `cwd`.
+pub fn create_body(rpc_id: str, cwd: str) -> str {
+    call_body(rpc_id, "session/create", { mut w =>
+        w.field_object("request") { mut w => w.field_str("cwd", cwd) }
+    })
+}
+
+/// The new session's ID in the value of `session/create`, or "".
+pub fn read_created(value: str) -> str {
+    let doc = std.json.Doc.parse(value) catch { std.json.Bad { .. } => return "" }
+    json_text(doc.root(), "sessionId")
+}
+
+/// Runs a line such as `/goal pause` the way DSH's own prompt box does.
+pub fn command_body(rpc_id: str, session: str, line: str) -> str {
+    call_body(rpc_id, "commands/execute", { mut w =>
+        w.field_str("agentId", session)
+        w.field_str("line", line)
+        w.field_array("submittedAttachments") { mut _ => () }
+    })
+}
+
+/// What became of a command.
+@derive(Eq, Show)
+pub enum CommandResult {
+    Done { text: str }
+    Failed { text: str }
+    /// DSH has no command of that name, so the line is a prompt like any other.
+    Unknown
+}
+
+pub fn read_command_result(value: str) -> CommandResult {
+    let doc = std.json.Doc.parse(value) catch { std.json.Bad { .. } => return .Unknown }
+    let .Some(result) = doc.root().get("result") else { return .Unknown }
+    let text = json_text(result, "text")
+    if json_text(result, "kind") == "error" { .Failed { text } } else { .Done { text } }
+}
+
 /// The JSON value inside a successful reply to the call `rpc_id`.
 pub fn reply_value(body: str, rpc_id: str) -> str fails { Refusal, BadReply } {
     let doc = std.json.Doc.parse(body) catch { std.json.Bad { .. } => fail BadReply { why: "the reply is not JSON" } }
@@ -213,29 +251,37 @@ pub fn read_accepted(value: str) -> bool {
 
 // ---- Streams ---------------------------------------------------------------
 
-/// Opens `session/follow`. It leaves out `activate`, so watching a session never wakes it up.
-pub fn follow_message(stream_id: str, session: str, parent: str) -> str {
+/// Opens a stream. `args` writes the fields of the endpoint's arguments.
+priv fn open_message(stream_id: str, endpoint: str, args: (mut std.json.Writer) -> ()) -> str {
     let w = std.json.Writer.new()
     w.object { mut w =>
         w.field_str("type", "open")
         w.field_str("streamId", stream_id)
-        w.field_str("endpoint", "session/follow")
+        w.field_str("endpoint", endpoint)
         w.field_object("payload") { mut w =>
-            w.field_object("args") { mut w =>
-                w.field_object("request") { mut w =>
-                    write_address(mut w, session, parent)
-                    w.field_bool("assistantStream", true)
-                    w.field_u64("maxMessages", MAX_MESSAGES)
-                    w.field_object("turnWindow") { mut w =>
-                        w.field_u64("minMessages", MIN_MESSAGES)
-                        w.field_u64("minTurns", 2)
-                    }
-                }
-            }
+            w.field_object("args") { mut w => args(mut w) }
         }
     }
     std.json.Writer.finish(move w)
 }
+
+/// Opens `session/follow`. It leaves out `activate`, so watching a session never wakes it up.
+pub fn follow_message(stream_id: str, session: str, parent: str) -> str {
+    open_message(stream_id, "session/follow", { mut w =>
+        w.field_object("request") { mut w =>
+            write_address(mut w, session, parent)
+            w.field_bool("assistantStream", true)
+            w.field_u64("maxMessages", MAX_MESSAGES)
+            w.field_object("turnWindow") { mut w =>
+                w.field_u64("minMessages", MIN_MESSAGES)
+                w.field_u64("minTurns", 2)
+            }
+        }
+    })
+}
+
+/// Opens the stream on which DSH asks people for decisions. Whoever opens it has to answer them.
+pub fn events_message(stream_id: str) -> str { open_message(stream_id, "$$events", { mut _ => () }) }
 
 pub fn cancel_message(stream_id: str) -> str {
     let w = std.json.Writer.new()

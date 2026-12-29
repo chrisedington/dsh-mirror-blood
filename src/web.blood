@@ -1,0 +1,56 @@
+/// Opens DSH's page in the browser.
+namespace dsh_mirror
+
+/// A browser that takes longer than this has started, and `xdg-open` only waits for it to end.
+const OPEN_NS: u64 = 4_000_000_000
+
+/// What to run, and what to write to it. On a Mac, the address goes through a pipe, because it holds the
+/// token and other users can read a program's arguments. `xdg-open` takes it no other way.
+pub fn open_command(os: std.os.Os, url: str) -> (std.sys.Command, str) {
+    if os is .MacOs {
+        // A quote or a backslash would end the text in the script early.
+        let safe = url.replace("\\", "%5C").replace("\"", "%22")
+        return (std.sys.command("osascript"), "open location \"$safe\"\n")
+    }
+    let cmd = std.sys.command("xdg-open")
+    cmd.args.push(url.clone())
+    (cmd, "")
+}
+
+/// Why there is no browser to open here, or "".
+pub fn no_browser(os: std.os.Os, remote: bool, display: bool) -> str {
+    if remote { return "This terminal is on another computer, so its browser wouldn't be yours" }
+    if !(os is .MacOs) && !display { return "This computer has no desktop to open a browser on" }
+    ""
+}
+
+/// Starts the browser and says what went wrong, or "".
+priv fn open_page(url: str) -> str needs { std.sys.Process } {
+    let (cmd, input) = open_command(std.os.target(), url)
+    let options = std.sys.SpawnOptions { stdin: if input.is_empty() { .Null } else { .Pipe }, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return "there is no ${cmd.program} here" }
+    let exit = try {
+        if !input.is_empty() {
+            child.write_all(std.bytes.of_str(input))?
+            child.close_stdin()
+        }
+        child.wait_within(OPEN_NS)?
+    } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => ()
+        .Err(left) => { let std.sys.IoDetachError { child: kept, error: _ } = left; kept.abort() }
+    }
+    match exit {
+        .None | .Some(.Code { code: 0 }) => ""
+        .Some(_) => "${cmd.program} failed"
+    }
+}
+
+/// Runs until `pages` is closed.
+pub fn run_opener(pages: std.sync.Channel<str>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker) needs { std.sys.Process, terminal.TermWakeSys } {
+    loop {
+        let url = pages.recv() catch { std.sync.ChannelClosed => break }
+        let why = open_page(url)
+        if !why.is_empty() { tell(inbox, waker, .Problem("Couldn't open a browser: $why. Ctrl+L copies the address instead.")) }
+    }
+}

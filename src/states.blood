@@ -31,7 +31,7 @@ pub fn empty_state(a: App) -> Option<State> {
         return .Some(State {
             title: "A fresh session"
             text: "Type a prompt below and press Enter. DSH does the work, and you watch it here."
-            keys: [("Ctrl+B", "other sessions"), ("F1", "all keys")]
+            keys: [("Shift+Tab", "what DSH may do without asking"), ("↑", "earlier prompts"), ("Ctrl+P", "all commands")]
         })
     }
     match a.link {
@@ -48,10 +48,12 @@ pub fn empty_state(a: App) -> Option<State> {
         .Live => {
             if !a.open.is_empty() { return .Some(State { title: "Opening the session", text: a.timeline.title.clone(), busy: true }) }
             if !a.listed { return .Some(State { title: "Loading your sessions", text: a.base.clone(), busy: true }) }
+            if a.starting { return .Some(State { title: "Starting a session", text: "DSH is getting it ready.", busy: true }) }
+            if a.watch_only { return .Some(State { title: "No sessions yet", text: "The first one that DSH starts shows up here at once.", keys: [("Ctrl+O", "open DSH in the browser")] }) }
             .Some(State {
                 title: "No sessions yet"
-                text: "Start your first chat in DSH's browser page. It shows up here at once."
-                keys: [("Ctrl+L", "copy DSH's address, to open in a browser"), ("Ctrl+R", "look again")]
+                text: "Type a prompt below and press Enter. DSH starts a session for it in this folder."
+                keys: [("Ctrl+N", "start an empty one"), ("Ctrl+O", "open DSH in the browser"), ("Ctrl+P", "all commands")]
             })
         }
     }
@@ -86,10 +88,14 @@ pub fn draw_state(state: State, mut v: tui.View<Msg>, width: u64, height: u64) {
         }
         if !state.keys.is_empty() {
             v.text("")
-            for (key, what) in state.keys {
-                v.rich { mut v =>
-                    v.span(key, tui.Style { foreground: th.accent.foreground, bold: true })
-                    v.span("  $what", tui.Style { foreground: th.quiet.foreground })
+            let widest: u64 = 0
+            for (key, _) in state.keys { widest = std.num.max(widest, ui.tokens.str_width_with(key, v.width_method)) }
+            v.col { mut v =>
+                for (key, what) in state.keys {
+                    v.rich { mut v =>
+                        v.span("${" ".repeat(widest - ui.tokens.str_width_with(key, v.width_method))}$key", tui.Style { foreground: th.accent.foreground, bold: true })
+                        v.span("  $what", tui.Style { foreground: th.quiet.foreground })
+                    }
                 }
             }
         }

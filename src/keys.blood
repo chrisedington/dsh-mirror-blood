@@ -1,0 +1,127 @@
+/// Keys, clicks and pastes: who gets them, and what they do there.
+namespace dsh_mirror
+
+/// `bytes` is where a paste keeps its text.
+pub fn App.handle(mut a: App, ev: terminal.Event, bytes: [u8]) -> tui.Action {
+    match ev {
+        .Mouse { kind, .. } => {
+            if kind == terminal.MOUSE_SCROLL_UP { a.scroll_up(3); return .Redraw }
+            if kind == terminal.MOUSE_SCROLL_DOWN { a.scroll = a.scroll.saturating_sub(3); return .Redraw }
+            return .None
+        }
+        .Paste { span } => {
+            let from = span.off.to_u64()
+            a.paste(std.text.from_utf8_lossy(bytes[from..from + span.len.to_u64()]))
+            return .Redraw
+        }
+        .Key { kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+        }
+        _ => return .None
+    }
+    if is_ctrl(ev, 'c') { return a.interrupt() }
+    a.quit_armed = false
+    a.notice = ""
+    if a.panel is .Help { a.panel = .None; return .Redraw }
+    for entry in ENTRIES { if entry.letter != 0 && is_ctrl(ev, entry.letter) { return a.run(entry.action) } }
+    if is_plain(ev, terminal.KEY_F1) { return a.run(.Help) }
+    if tui.matches_chord(tui.chord(terminal.KEY_TAB, terminal.MOD_SHIFT), ev) {
+        if !(a.panel is .Permissions) { return a.run(.Permissions) }
+        a.menu.cursor = (a.menu.cursor + 1) % PRESETS.len
+        return .Redraw
+    }
+    if is_plain(ev, terminal.KEY_PAGE_UP) { a.scroll_up(a.page); return .Redraw }
+    if is_plain(ev, terminal.KEY_PAGE_DOWN) { a.scroll = a.scroll.saturating_sub(a.page); return .Redraw }
+    match a.panel {
+        .None => { if !a.ask_key(ev) { a.prompt_key(ev) } }
+        .Sessions => a.browse_key(ev)
+        .Menu | .Permissions | .FullAccess => return a.menu_key(ev)
+        .Help => ()
+    }
+    .Redraw
+}
+
+/// Older messages load by themselves when someone gets to the top.
+priv fn App.scroll_up(mut a: App, lines: u64) {
+    a.scroll += lines
+    if a.scroll + a.page + 2 >= a.lines.len() { a.read_older() }
+}
+
+priv fn App.paste(mut a: App, text: str) {
+    match a.panel {
+        .Sessions => a.finder.type_in(text)
+        .Menu => a.menu.type_in(text)
+        .None => {
+            a.on_ask = false
+            let _ = a.input.paste(text)
+        }
+        .Permissions | .FullAccess | .Help => ()
+    }
+}
+
+// ---- The prompt ------------------------------------------------------------
+
+priv fn App.prompt_key(mut a: App, ev: terminal.Event) {
+    if is_plain(ev, terminal.KEY_TAB) {
+        if a.asked() is .Some(_) { a.on_ask = true } else { a.browse() }
+        return
+    }
+    let row = a.input.cursor_coords().1
+    let past: Option<str> = if is_plain(ev, terminal.KEY_UP) && row == 0 {
+        a.history.back(a.input.text(), past_prompts(a.sent, a.timeline.items))
+    } else if is_plain(ev, terminal.KEY_DOWN) && row + 1 >= a.input.line_count() {
+        a.history.forward(a.input.text())
+    } else { .None }
+    if past is .Some(text) { a.input.set_text(text); return }
+    if ev is .Key { code, mods, kind, .. } {
+        if a.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Submit { a.submit() }
+    }
+}
+
+// ---- Lists -----------------------------------------------------------------
+
+priv fn App.browse_key(mut a: App, ev: terminal.Event) {
+    if is_plain(ev, terminal.KEY_TAB) { a.panel = .None; return }
+    let rows = a.rows()
+    match a.finder.press(ev, rows.len()) {
+        .Left => { a.panel = .None }
+        .Searched => { if a.finder.filter.is_empty() { a.browse() } }
+        .Chosen => {
+            if a.finder.cursor < rows.len() {
+                let id = a.sessions[rows[a.finder.cursor]].id.clone()
+                a.open_session(id)
+            }
+        }
+        .Moved => ()
+    }
+}
+
+priv fn App.menu_key(mut a: App, ev: terminal.Event) -> tui.Action {
+    let rows = match a.panel { .Menu => a.menu_entries().len(), .Permissions => PRESETS.len, _ => 2 }
+    let picked = a.menu.press(ev, rows)
+    // Only the commands can be searched.
+    if !(a.panel is .Menu) { a.menu.filter = "" }
+    match picked {
+        .Left => { a.panel = if a.panel is .FullAccess { .Permissions } else { .None } }
+        .Chosen => return a.pick_row()
+        .Moved | .Searched => ()
+    }
+    .Redraw
+}
+
+/// Does what the row under the menu's cursor says.
+pub fn App.pick_row(mut a: App) -> tui.Action {
+    let row = a.menu.cursor
+    match a.panel {
+        .Menu => {
+            let entries = a.menu_entries()
+            if row < entries.len() { return a.run(entries[row].action) }
+        }
+        .Permissions => { if row < PRESETS.len { a.choose_permission(row) } }
+        .FullAccess => {
+            if row == 0 { a.panel = .None } else { a.choose_permission(PRESETS.len - 1) }
+        }
+        .None | .Sessions | .Help => ()
+    }
+    .Redraw
+}

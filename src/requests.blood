@@ -1,0 +1,97 @@
+/// What DSH asks the person, and how the answer gets back to it.
+namespace dsh_mirror
+
+/// A request that has just come up ignores Enter for this long, in case it was meant for something else.
+const ASK_GUARD_MS: u64 = 500
+
+/// The session, or the one it works for.
+priv fn App.root_of(a: App, id: str) -> str {
+    for s in a.sessions { if s.id == id && !s.parent.is_empty() { return s.parent.clone() } }
+    id.clone()
+}
+
+/// What the list calls the session, or "" if the list doesn't have it.
+pub fn App.name_of(a: App, id: str) -> str {
+    match a.sessions.find({ s => s.id == id }) { .Some(s) => session_name(s), .None => "" }
+}
+
+/// The first request that belongs on the screen: the open session's own, or one of its subagents'.
+pub fn App.asked(a: App) -> Option<u64> {
+    if a.open.is_empty() { return .None }
+    for i in 0..a.asks.len() { if a.asks[i].session == a.open || a.root_of(a.asks[i].session) == a.open { return .Some(i) } }
+    .None
+}
+
+/// DSH waits for an answer in this session or for one of its subagents.
+pub fn App.needs_you(a: App, id: str) -> bool {
+    for ask in a.asks { if ask.session == id || a.root_of(ask.session) == id { return true } }
+    false
+}
+
+/// Gives the keyboard to the request on the screen, unless a prompt is being written.
+pub fn App.focus_ask(mut a: App) {
+    a.on_ask = false
+    if a.asked() is .Some(i) {
+        a.on_ask = a.input.is_empty() && a.asks[i].question().choices.len() > 1
+        a.ask_since = a.now
+    }
+}
+
+pub fn App.take_ask(mut a: App, ask: Ask) {
+    if ask.questions.is_empty() { a.send_answer(ask, .Pass); return }
+    let had = a.asked() is .Some(_)
+    a.asks.retain { old => old.event != ask.event }
+    a.asks.push(ask.clone())
+    if had { return }
+    if a.asked() is .Some(_) { a.focus_ask(); return }
+    // Right after the start there is no list yet, and the session that opens may be the one that asks.
+    let name = a.name_of(a.root_of(ask.session))
+    if !name.is_empty() { a.notice = "“$name” waits for your answer. Ctrl+B finds it." }
+}
+
+/// The request got its answer, or DSH no longer needs one.
+pub fn App.drop_ask(mut a: App, event: str, how: AskEvent) {
+    let first = match a.asked() { .Some(i) => a.asks[i].event.clone(), .None => "" }
+    for i in 0..a.asks.len() { if a.asks[i].event == event { a.asks[i].state = a.asks[i].state.next(how) } }
+    a.asks.retain { ask => !(ask.state is .Done) }
+    if first == event { a.focus_ask() }
+}
+
+/// Gives `words` as the answer, or the choices if there are none.
+pub fn App.answer(mut a: App, words: str) {
+    let .Some(i) = a.asked() else { return }
+    let reply = a.asks[i].answer(words)
+    if reply is .Some(done) { a.send_answer(a.asks[i].clone(), done) } else { a.focus_ask() }
+}
+
+/// What is typed in the prompt box answers the question on the screen.
+pub fn App.takes_words(a: App) -> bool {
+    match a.asked() { .Some(i) => a.asks[i].state is .Asking && a.asks[i].question().free, .None => false }
+}
+
+pub fn App.pick_choice(mut a: App, row: u64) {
+    let .Some(i) = a.asked() else { return }
+    if a.now < a.ask_since + ASK_GUARD_MS { return }
+    a.asks[i].cursor = row
+    if a.asks[i].question().many && !a.asks[i].question().choices[row].skips { a.asks[i].tick(); a.on_ask = true } else { a.answer("") }
+}
+
+/// Handles a key for the request on the screen. Anything it doesn't know goes to the prompt box, and the
+/// keyboard goes with it, so nobody answers by typing.
+pub fn App.ask_key(mut a: App, ev: terminal.Event) -> bool {
+    if !a.on_ask { return false }
+    let .Some(i) = a.asked() else { a.on_ask = false; return false }
+    if is_plain(ev, terminal.KEY_UP) || is_plain(ev, terminal.KEY_LEFT) { a.asks[i].step(false); return true }
+    if is_plain(ev, terminal.KEY_DOWN) || is_plain(ev, terminal.KEY_RIGHT) { a.asks[i].step(true); return true }
+    if is_plain(ev, ' ') && a.asks[i].question().many { a.asks[i].tick(); return true }
+    if is_plain(ev, terminal.KEY_ENTER) {
+        if a.now >= a.ask_since + ASK_GUARD_MS { a.answer("") }
+        return true
+    }
+    a.on_ask = false
+    is_plain(ev, terminal.KEY_ESCAPE) || is_plain(ev, terminal.KEY_TAB)
+}
+
+pub fn App.send_answer(mut a: App, ask: Ask, reply: Reply) {
+    a.outbox.push(.Answer { cookie: a.cookie.clone(), client: ask.client.clone(), event: ask.event.clone(), reply: reply.clone() })
+}

@@ -141,8 +141,39 @@ test "Timeline keeps todos and the goal up to date" {
     let t = loaded()
     t.apply(event(20, "todo/write", r#"{"todos":[{"content":"A","status":"completed"},{"content":"B"},{"status":"pending"}]}"#))
     assert t.todos == [Todo { text: "A", state: .Done }, Todo { text: "B", state: .Open }]
-    t.apply(event(21, "goal/change", r#"{"goal":{"objective":"Ship"}}"#))
-    assert t.goal == "Ship"
-    t.apply(event(22, "goal/change", r#"{"goal":null}"#))
-    assert t.goal.is_empty()
+    t.apply(event(21, "goal/change", r#"{"operation":"create","goal":{"objective":"Ship","phase":"active","maxGoalRounds":9},"roundsStarted":0}"#))
+    assert t.goal == .Some(Goal { text: "Ship", rounds: 9 })
+    t.apply(event(22, "user/message", r#"{"source":{"kind":"goal","round":2},"content":[{"type":"text","text":"Go on"}]}"#))
+    assert t.goal == .Some(Goal { text: "Ship", round: 2, rounds: 9 })
+    let last = t.items[t.items.len() - 1].clone()
+    assert last.kind is .Info && last.title == "Goal" && last.text == "Round 2"
+    t.apply(event(23, "goal/change", r#"{"operation":"block","goal":{"objective":"Ship","phase":"blocked","maxGoalRounds":9,"blockedReason":{"code":"x","message":"No key"}},"roundsStarted":2}"#))
+    assert t.goal == .Some(Goal { text: "Ship", phase: .Blocked, round: 2, rounds: 9, why: "No key" })
+    t.apply(event(24, "goal/change", r#"{"operation":"clear","cleared":{"id":"g"}}"#))
+    assert t.goal is .None
+}
+
+test "a command's result keeps its lines, but the goal's only its first" {
+    let t = Timeline.new()
+    t.apply(event(1, "command/done", r#"{"commandId":"c1","kind":"success","text":"No goal is currently set.\nUsage: /goal"}"#))
+    t.apply(event(2, "command/done", r#"{"commandId":"c2","kind":"success","text":"Goal paused\nStatus: paused\nRounds: 3"}"#))
+    t.apply(event(3, "command/done", r#"{"commandId":"c3","kind":"error","text":"No\nway"}"#))
+    assert t.items[0].text == "No goal is currently set." && t.items[0].detail == "Usage: /goal"
+    assert t.items[1].text == "Goal paused" && t.items[1].detail.is_empty()
+    assert t.items[2].kind is .Warning && t.items[2].text == "No\nway"
+}
+
+test "a tool says what it was asked to do" {
+    assert tool_summary(r#"{"command":"ls","description":"Look around"}"#) == "Look around"
+    assert tool_summary(r#"{"questions":[{"id":"q","question":"Which one?"}]}"#) == "Which one?"
+    assert tool_subject(r#"{"command":"ls","description":"Look around"}"#) == "ls"
+}
+
+test "Timeline follows the session's permissions" {
+    let t = Timeline.new()
+    t.apply(r#"{"type":"snapshot","projections":{"values":{"goal":null,"permissions":{"currentValue":"read-only"}}},"records":[]}"#)
+    assert t.permission == "read-only" && t.goal is .None
+    t.apply(event(1, "permission/preset", r#"{"preset":"workspace-write"}"#))
+    assert t.permission == "workspace-write"
+    assert preset(t.permission).name == "Workspace Write" && preset("custom").name == "Custom"
 }

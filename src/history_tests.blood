@@ -1,0 +1,28 @@
+namespace dsh_mirror
+
+test "Up and Down walk through the prompts and come back to the draft" {
+    let h = History.new()
+    let prompts: Vec<str> = ["one", "two"]
+    assert h.back("draft", prompts) == .Some("two")
+    assert h.back("two", prompts) == .Some("one")
+    assert h.back("one", prompts) is .None
+    assert h.forward("one") == .Some("two")
+    assert h.forward("two") == .Some("draft")
+    assert h.forward("draft") is .None
+}
+
+test "a prompt that was changed is the new draft" {
+    let h = History.new()
+    let prompts: Vec<str> = ["one", "two"]
+    let _ = h.back("", prompts)
+    assert h.forward("two!") is .None
+    assert h.back("two!", prompts) == .Some("two")
+    assert h.forward("two") == .Some("two!")
+    assert h.back("", []) is .None
+}
+
+test "past_prompts puts the open session's prompts last, each of them once" {
+    let mine = Item { kind: .Prompt, id: "", title: YOU, text: "b", detail: "" }
+    let items: Vec<Item> = [mine.clone(), Item { title: "Goal", text: "g", ..mine.clone() }, Item { text: " ", ..mine.clone() }, Item { kind: .Answer, text: "x", ..mine.clone() }, Item { text: "c", ..mine.clone() }]
+    assert past_prompts(["a", "b", "a"], items) == ["a", "b", "c"]
+}

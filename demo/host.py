@@ -3,6 +3,7 @@
 
     demo/host.py            prints the address to follow
     demo/host.py --busy     the first session's turn is still running
+    demo/host.py --ask      and it waits for permission to run a command
 
 It needs Python 3.9 or newer and nothing else.
 """
@@ -14,10 +15,13 @@ import struct
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 TOKEN, COOKIE = "demo-token", "demo=1"
+FOLDER = "/home/sam/ledger"
+PRESETS = ["read-only", "workspace-write", "danger-full-access"]
 MODEL = "deepseek-flash"
 MINUTE = 60_000
 ANSWER = """Found it. `Export` loads **every row into memory** before it writes the first one. Streaming them keeps memory flat:
@@ -58,9 +62,9 @@ def now():
 
 class Session:
     def __init__(self, key, title, ago=0, parent="", running=False, **values):
-        self.key, self.parent, self.running = key, parent, running
+        self.key, self.parent, self.running, self.turn = key, parent, running, None
         self.updated = now() - ago
-        self.values = {"title": title, "modelSelection": {"lastUsed": {"model": MODEL}}, **values}
+        self.values = {"title": title, "modelSelection": {"lastUsed": {"model": MODEL}}, "permissions": {"currentValue": "workspace-write"}, "goal": None, **values}
         self.records, self.window, self.watchers = [], 0, []
 
     def add(self, kind, data):
@@ -79,20 +83,27 @@ class Session:
         """The records of a call and of its result."""
         call = f"call-{len(self.records)}"
         yield self.add("tool/call", {"callId": call, "name": name, "arguments": json.dumps(arguments)})
-        yield self.add("tool/result", {"message": {"toolCallId": call, "isError": False, "content": [{"type": "text", "text": result}]}})
+        yield self.result(call, result)
+
+    def result(self, call, text, failed=False):
+        return self.add("tool/result", {"message": {"toolCallId": call, "isError": failed, "content": [{"type": "text", "text": text}]}})
 
     def listed(self):
         origin = {"origin": "subagent", "parentSessionId": self.parent} if self.parent else {}
-        return {"sessionId": self.key, "cwd": "/home/sam/ledger", "updatedAt": self.updated, "running": self.running,
-                "blank": False, "projections": {"values": {"title": self.values["title"]}}, **origin}
+        return {"sessionId": self.key, "cwd": FOLDER, "updatedAt": self.updated, "running": self.running,
+                "blank": not any(r["event"]["type"] == "user/message" for r in self.records), "projections": {"values": {"title": self.values["title"]}}, **origin}
 
     def snapshot(self):
-        return {"type": "snapshot", "header": {"id": self.key, "cwd": "/home/sam/ledger"}, "hasMore": self.window > 0,
+        return {"type": "snapshot", "header": {"id": self.key, "cwd": FOLDER}, "hasMore": self.window > 0,
                 "projections": {"values": self.values}, "records": self.records[self.window:]}
 
 
+def goal(objective, phase="active", rounds=0):
+    return {"goal": {"id": "goal-1", "objective": objective, "phase": phase, "maxGoalRounds": 256}, "roundsStarted": rounds}
+
+
 def demo_sessions(busy):
-    main = Session("export-1", "Speed up the export job", 5_000, running=busy, goal={"goal": {"objective": "Export 2 million rows in under a minute"}},
+    main = Session("export-1", "Speed up the export job", 5_000, running=busy, goal=goal("Export 2 million rows in under a minute", rounds=3),
                    contextPressure={"pressureTokens": 42_800, "contextWindow": 128_000},
                    todos=[{"content": "Measure the current run", "status": "completed"},
                           {"content": "Stream rows instead of loading", "status": "completed"},
@@ -135,6 +146,10 @@ class Host(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
         self.streams = set()
         self.sessions, self.pause, self.prompts, self.cancels = demo_sessions(busy), pause, [], []
+        # What waits for a person, who gets to hear of it, and what they said.
+        self.requests, self.answerers, self.answers = {}, [], []
+        # How long /compact takes, in seconds.
+        self.compacting = 0.5
         self.url = f"http://127.0.0.1:{self.server_port}/?token={TOKEN}"
 
     def handle_error(self, request, client_address):
@@ -148,11 +163,78 @@ class Host(ThreadingHTTPServer):
             stream.shutdown(socket.SHUT_RDWR)
 
     def send(self, session, value):
-        for watcher in list(session.watchers):
+        self.tell(session.watchers, value)
+
+    def tell(self, watchers, value):
+        for watcher in list(watchers):
             try:
                 watcher(value)
             except OSError:
-                session.watchers.remove(watcher)
+                watchers.remove(watcher)
+
+    def ask(self, session, event, request):
+        """Asks every mirror for a decision. The first answer counts, and the others hear that it is over."""
+        key = str(uuid.uuid4())
+        frame = {"type": "waterfall", "event": event, "eventId": key, "agentId": session.key, "request": request}
+        self.requests[key] = frame
+        self.tell(self.answerers, frame)
+        return key
+
+    def withdraw(self, key):
+        """The request got its answer, or nobody needs one any more."""
+        if self.requests.pop(key, None):
+            self.tell(self.answerers, {"type": "cancel", "eventId": key})
+
+    def ask_permission(self, session, command="go test ./internal/export -run TwoMillionRows", why="The full export writes 2.1 GB outside the project"):
+        call = f"call-{len(session.records)}"
+        self.send(session, session.add("tool/call", {"callId": call, "name": "bash", "arguments": json.dumps({"command": command})}))
+        return call, self.ask(session, "approval/request", {"toolName": "bash", "callId": call, "reason": "escalate", "displayReason": {"en": why}})
+
+    def run_if_allowed(self, session, output):
+        """Waits for a person to allow the command. Says whether they did."""
+        turn = session.turn
+        call, request = self.ask_permission(session)
+        while request in self.requests:
+            time.sleep(0.02)
+        if session.turn is not turn:
+            return False
+        allowed = bool(self.answers) and self.answers[-1].get("value") == "allowed-once"
+        time.sleep(self.pause * 12)
+        self.send(session, session.result(call, output if allowed else "The person said no.", not allowed))
+        return allowed
+
+    def answer(self, args):
+        self.answers.append(args["outcome"])
+        self.withdraw(args["eventId"])
+
+    def command(self, session, line):
+        """Runs a slash command. Without a result, the line is a prompt like any other."""
+        name, _, rest = line[1:].partition(" ")
+        run = f"cmd-{len(session.records)}"
+        if name == "permission":
+            kind, text = ("success", f"preset {rest}") if rest in PRESETS else ("error", f"unknown preset {rest}")
+            change = ("permission/preset", {"preset": rest})
+            session.values["permissions"] = {"currentValue": rest}
+        elif name == "goal":
+            old = session.values["goal"]
+            if rest == "clear":
+                new, change = None, ("goal/change", {"operation": "clear", "cleared": {"id": "goal-1"}})
+            else:
+                phase = {"pause": "paused", "resume": "active"}.get(rest)
+                new = goal(old["goal"]["objective"], phase, old["roundsStarted"]) if phase else goal(rest)
+                change = ("goal/change", {"operation": rest, **new})
+            session.values["goal"] = new
+            kind, text = "success", f"Goal {'cleared' if new is None else new['goal']['phase']}"
+        elif name == "compact":
+            time.sleep(self.compacting)
+            kind, text, change = "success", "Compacted 11 history items (~4674 tokens).", None
+        else:
+            return {}
+        self.send(session, session.add("command/run", {"commandId": run, "name": name, "args": rest}))
+        if kind == "success" and change:
+            self.send(session, session.add(*change))
+        self.send(session, session.add("command/done", {"commandId": run, "kind": kind, "text": text}))
+        return {"value": {"commandId": run, "result": {"kind": kind, "text": text}}}
 
     def stream(self, session, attempt, **parts):
         """Sends an answer word by word, and then as a record, the way DSH does."""
@@ -170,24 +252,41 @@ class Host(ThreadingHTTPServer):
 
     def reply(self, session, text, request):
         session.running, session.updated = True, now()
+        # A turn that is stopped says no more, also when the next one has begun.
+        turn = session.turn = object()
         self.send(session, session.add("turn/start", {"turn": 3}))
         self.send(session, session.ask(text, request))
         if "2M" in text:
             self.stream(session, request, reasoning=PROOF_THOUGHT)
-            for record in session.tool("bash", {"command": "go test ./internal/export -run TwoMillionRows"}, "ok   ledger/internal/export   41.3s"):
-                self.send(session, record)
-                time.sleep(self.pause * 12)
-            session.values["todos"] = [{**todo, "status": "completed"} for todo in session.values["todos"]]
-            self.send(session, session.add("todo/write", {"todos": session.values["todos"]}))
-            self.stream(session, request + "-2", text=PROOF)
+            if self.run_if_allowed(session, "ok   ledger/internal/export   41.3s"):
+                session.values["todos"] = [{**todo, "status": "completed"} for todo in session.values["todos"]]
+                self.send(session, session.add("todo/write", {"todos": session.values["todos"]}))
+                self.stream(session, request + "-2", text=PROOF)
+                session.values["goal"] = goal(session.values["goal"]["goal"]["objective"], "complete", 3)
+                self.send(session, session.add("goal/change", session.values["goal"]))
+            elif session.turn is turn:
+                self.stream(session, request + "-2", text="Then I leave it at the short test.")
         else:
             self.stream(session, request, reasoning="This is the demo, so I only repeat the prompt.", text=f"You said: {text}")
-        session.running, session.updated = False, now()
-        self.send(session, session.add("turn/end", {"turn": 3, "reason": {"kind": "completed"}}))
+        if session.turn is turn:
+            session.running, session.updated = False, now()
+            self.send(session, session.add("turn/end", {"turn": 3, "reason": {"kind": "completed"}}))
 
-    def call(self, method, request):
+    def call(self, method, args):
+        """The fields of the reply. DSH leaves out `value` when a method has nothing to say."""
+        if method == "$events/result":
+            return self.answer(args) or {}
+        if method == "commands/execute":
+            return self.command(self.sessions[args["agentId"]], args["line"])
+        return {"value": self.about(method, args.get("request", {}))}
+
+    def about(self, method, request):
         if method == "session/list":
             return {"items": [session.listed() for session in self.sessions.values()]}
+        if method == "session/create":
+            session = Session(f"session-{uuid.uuid4()}", None)
+            self.sessions[session.key] = session
+            return {"sessionId": session.key, "agentPreset": "standard"}
         address = request.get("address", request)
         session = self.sessions[address.get("childSessionId") or address["sessionId"]]
         if method == "session/projections":
@@ -197,7 +296,9 @@ class Host(ThreadingHTTPServer):
             return {"records": older, "hasMore": False}
         if method == "session/cancel":
             self.cancels.append(session.key)
-            session.running = False
+            session.running, session.turn = False, None
+            for key in [key for key, frame in self.requests.items() if frame["agentId"] == session.key]:
+                self.withdraw(key)
             self.send(session, session.add("turn/end", {"turn": 2, "reason": {"kind": "cancelled"}}))
             return {"accepted": True}
         if method == "session/prompt":
@@ -228,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer(401)
         args = body["payload"]["args"]
         try:
-            result = {"ok": True, "value": self.server.call(body["method"], args.get("request", {}))}
+            result = {"ok": True, **self.server.call(body["method"], args)}
         except KeyError as missing:
             result = {"ok": False, "error": {"code": "demo/unknown", "message": f"The demo doesn't have {missing}"}}
         reply = {"type": "server-response", "rpcId": body["rpcId"], "result": result}
@@ -250,10 +351,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
         self.server.streams.add(self.connection)
+        self.lock, self.watching = threading.Lock(), {}
         try:
             self.stream()
         finally:
             self.server.streams.discard(self.connection)
+            for stream in list(self.watching):
+                self.forget(stream)
+
+    def forget(self, stream):
+        watchers, watcher = self.watching.pop(stream, ([], None))
+        if watcher in watchers:
+            watchers.remove(watcher)
 
     def write_frame(self, opcode, data):
         size = len(data)
@@ -263,7 +372,6 @@ class Handler(BaseHTTPRequestHandler):
 
     def stream(self):
         """Serves the WebSocket until the mirror closes it. Its messages are short, so each is one frame."""
-        self.lock, streams = threading.Lock(), {}
         while True:
             head = self.rfile.read(2)
             if len(head) < 2:
@@ -281,24 +389,31 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             message = json.loads(data)
             stream = message["streamId"]
-            if message["type"] == "cancel" and stream in streams:
-                session, watcher = streams.pop(stream)
-                if watcher in session.watchers:
-                    session.watchers.remove(watcher)
+            if message["type"] == "cancel":
+                self.forget(stream)
             if message["type"] == "open":
-                address = message["payload"]["args"]["request"]["address"]
-                session = self.server.sessions[address.get("childSessionId") or address["sessionId"]]
-
                 def watcher(value, stream=stream):
                     self.write_frame(1, json.dumps({"type": "item", "streamId": stream, "value": value}).encode())
 
-                streams[stream] = (session, watcher)
+                if message["endpoint"] == "$events":
+                    self.watching[stream] = (self.server.answerers, watcher)
+                    watcher({"type": "ready", "clientId": str(uuid.uuid4()), "host": {"home": "/home/sam"}})
+                    for request in list(self.server.requests.values()):
+                        watcher(request)
+                    self.server.answerers.append(watcher)
+                    continue
+                address = message["payload"]["args"]["request"]["address"]
+                session = self.server.sessions[address.get("childSessionId") or address["sessionId"]]
+
+                self.watching[stream] = (session.watchers, watcher)
                 watcher(session.snapshot())
                 session.watchers.append(watcher)
 
 
 if __name__ == "__main__":
-    host = Host(busy="--busy" in sys.argv)
+    host = Host(busy="--busy" in sys.argv or "--ask" in sys.argv)
+    if "--ask" in sys.argv:
+        host.ask_permission(host.sessions["export-1"])
     print(f"dsh web: {host.url}", flush=True)
     try:
         host.serve_forever()

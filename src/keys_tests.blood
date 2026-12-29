@@ -1,0 +1,291 @@
+namespace dsh_mirror
+
+const CTRL: u8 = terminal.MOD_CTRL
+const UP: u32 = terminal.KEY_UP
+const DOWN: u32 = terminal.KEY_DOWN
+const ENTER: u32 = terminal.KEY_ENTER
+const ESCAPE: u32 = terminal.KEY_ESCAPE
+const TAB: u32 = terminal.KEY_TAB
+
+/// The open session, with its turn over.
+fn idle() -> App {
+    let a = opened()
+    let _ = a.receive(.Frame { session: "main", json: event(90, "turn/end", r#"{"turn":1,"reason":{"kind":"completed"}}"#) })
+    let _ = orders(mut a)
+    a
+}
+
+/// The open session, waiting for an answer that has been on the screen for a while.
+fn asked(json: str) -> App {
+    let a = opened()
+    let _ = a.receive(.Asked(read_ask(json)))
+    a.now += 1_000
+    a
+}
+
+// ---- Earlier prompts -------------------------------------------------------
+
+test "Up brings back earlier prompts and Down the draft" {
+    let a = idle()
+    type_text(mut a, "Second")
+    let _ = press(mut a, ENTER, 0)
+    type_text(mut a, "draft")
+    let _ = press(mut a, UP, 0)
+    assert a.input.text() == "Second"
+    let _ = press(mut a, UP, 0)
+    assert a.input.text() == "Check it\n\n[image]"
+    // Inside a prompt of several lines, Up first goes to its top.
+    let _ = press(mut a, UP, 0)
+    let _ = press(mut a, UP, 0)
+    let _ = press(mut a, UP, 0)
+    assert a.input.text() == "Check it\n\n[image]"
+    let _ = press(mut a, DOWN, 0)
+    let _ = press(mut a, DOWN, 0)
+    let _ = press(mut a, DOWN, 0)
+    assert a.input.text() == "Second"
+    let _ = press(mut a, DOWN, 0)
+    assert a.input.text() == "draft"
+    let _ = press(mut a, DOWN, 0)
+    assert a.input.text() == "draft"
+}
+
+test "the prompts of this run are there in the next session too" {
+    let a = idle()
+    type_text(mut a, "Look")
+    let _ = press(mut a, ENTER, 0)
+    a.open_session("other")
+    let _ = press(mut a, UP, 0)
+    assert a.input.text() == "Look"
+}
+
+// ---- New sessions ----------------------------------------------------------
+
+test "Ctrl+N starts a session in the same folder and opens it" {
+    let a = idle()
+    type_text(mut a, "half a thought")
+    let _ = press(mut a, 'n', CTRL)
+    let _ = press(mut a, 'n', CTRL)
+    assert a.starting && orders(mut a) == [.Create { cookie: "c=1", cwd: "/w" }]
+    let _ = a.receive(.Created { id: "session-new", why: "" })
+    assert !a.starting && a.open == "session-new" && a.input.text() == "half a thought" && a.timeline.title == "New session"
+    assert orders(mut a) == [.Follow { session: "session-new", parent: "" }, .List { cookie: "c=1" }]
+    // It is empty, so there is no need for another.
+    let _ = a.receive(.Frame { session: "session-new", json: r#"{"type":"snapshot","records":[]}"# })
+    let _ = press(mut a, 'n', CTRL)
+    assert orders(mut a).is_empty() && a.notice.contains("new")
+}
+
+test "Ctrl+N opens an empty session of that folder instead of making another" {
+    let a = idle()
+    let blank = Session { blank: true, ..session("session-blank", "", "") }
+    let _ = a.receive(.Sessions([session("main", "Main", ""), Session { id: "far", cwd: "/elsewhere", ..blank.clone() }, blank.clone()]))
+    let _ = press(mut a, 'n', CTRL)
+    assert a.open == "session-blank" && a.timeline.title == "New session"
+}
+
+test "the first prompt starts a session and then goes to it" {
+    let a = App.new("http://h/?token=t", "", Ids.new(7, 1_000))
+    a.here = "/mine"
+    let _ = a.receive(.Link { state: .Live, why: "", cookie: "c" })
+    let _ = a.receive(.Sessions([]))
+    let _ = orders(mut a)
+    type_text(mut a, "Hello")
+    let _ = press(mut a, ENTER, 0)
+    assert orders(mut a) == [.Create { cookie: "c", cwd: "/mine" }] && a.input.text() == "Hello"
+    let _ = a.receive(.Created { id: "", why: "No such folder" })
+    assert a.notice.contains("No such folder") && a.input.text() == "Hello"
+    let _ = press(mut a, ENTER, 0)
+    let _ = a.receive(.Created { id: "s1", why: "" })
+    let sent = orders(mut a)
+    assert sent[sent.len() - 1] is .Prompt { session: "s1", text: "Hello", .. }
+    assert a.input.is_empty()
+}
+
+test "a prompt sent while a session is starting waits for it" {
+    let a = idle()
+    let _ = press(mut a, 'n', CTRL)
+    let _ = orders(mut a)
+    type_text(mut a, "Hi")
+    let _ = press(mut a, ENTER, 0)
+    assert orders(mut a).is_empty()
+    let _ = a.receive(.Created { id: "s1", why: "" })
+    let sent = orders(mut a)
+    assert sent[sent.len() - 1] is .Prompt { session: "s1", text: "Hi", .. }
+}
+
+// ---- Commands --------------------------------------------------------------
+
+test "a slash command runs, and one that fails gives its text back" {
+    let a = idle()
+    type_text(mut a, "/goal Ship it")
+    let _ = press(mut a, ENTER, 0)
+    let sent = orders(mut a)
+    assert sent[0] is .Command { session: "main", line: "/goal Ship it", .. }
+    let request = a.timeline.items[3].id.clone()
+    let _ = a.receive(.CommandDone { request, why: "" })
+    assert a.timeline.items.len() == 3
+    type_text(mut a, "/goal nonsense")
+    let _ = press(mut a, ENTER, 0)
+    let again = a.timeline.items[3].id.clone()
+    let _ = a.receive(.CommandDone { request: again, why: "No goal" })
+    assert a.notice.contains("No goal") && a.input.text() == "/goal nonsense"
+}
+
+test "the menu finds a command by a few letters and runs it" {
+    let a = opened()
+    let _ = press(mut a, 'p', CTRL)
+    assert a.panel is .Menu
+    type_text(mut a, "sttu")
+    assert a.menu_entries()[0].action is .Stop
+    let _ = press(mut a, ENTER, 0)
+    assert orders(mut a) == [.Cancel { cookie: "c=1", session: "main" }] && a.panel is .None
+    let _ = press(mut a, 'p', CTRL)
+    let _ = press(mut a, 'p', CTRL)
+    assert a.panel is .None
+}
+
+test "the menu can quit" {
+    let a = idle()
+    let _ = press(mut a, 'p', CTRL)
+    type_text(mut a, "quit")
+    assert press(mut a, ENTER, 0) is .Quit
+    let _ = press(mut a, 'p', CTRL)
+    type_text(mut a, "quit")
+    assert a.receive(.PickRow(0)) is .Quit
+}
+
+test "the menu offers only what makes sense now" {
+    let a = idle()
+    assert !a.offers(.Stop) && !a.offers(.PauseGoal) && a.offers(.SetGoal) && a.offers(.CopyAnswer)
+    let _ = a.receive(.Frame { session: "main", json: event(91, "goal/change", r#"{"goal":{"objective":"Ship","phase":"paused"}}"#) })
+    assert a.offers(.ResumeGoal) && a.offers(.ClearGoal) && !a.offers(.PauseGoal)
+    a.watch_only = true
+    let writes: Vec<Action> = [.NewSession, .Permissions, .SetGoal, .ResumeGoal, .ClearGoal, .Compact, .Mode]
+    for entry in a.menu_entries() { assert !writes.contains(entry.action) }
+}
+
+test "no two commands share a key" {
+    for i in 0..ENTRIES.len {
+        for k in 0..i { assert ENTRIES[i].letter == 0 || ENTRIES[i].letter != ENTRIES[k].letter }
+    }
+}
+
+// ---- Permissions -----------------------------------------------------------
+
+test "Shift+Tab changes the permissions" {
+    let a = idle()
+    let _ = a.receive(.Frame { session: "main", json: event(91, "permission/preset", r#"{"preset":"workspace-write"}"#) })
+    let _ = press(mut a, TAB, terminal.MOD_SHIFT)
+    assert a.panel is .Permissions && a.menu.cursor == 1
+    let _ = press(mut a, UP, 0)
+    let _ = press(mut a, ENTER, 0)
+    assert a.panel is .None && a.changing == "read-only"
+    assert orders(mut a)[0] is .Command { session: "main", request: "", line: "/permission read-only", .. }
+    let _ = a.receive(.CommandDone { request: "", why: "unknown preset" })
+    assert a.changing.is_empty() && a.notice.contains("unknown preset") && a.input.is_empty()
+}
+
+test "full access needs a second yes, and Enter alone doesn't give it" {
+    let a = idle()
+    let _ = press(mut a, TAB, terminal.MOD_SHIFT)
+    let _ = press(mut a, DOWN, 0)
+    let _ = press(mut a, DOWN, 0)
+    let _ = press(mut a, ENTER, 0)
+    assert a.panel is .FullAccess && orders(mut a).is_empty()
+    let _ = press(mut a, ENTER, 0)
+    assert a.panel is .None && orders(mut a).is_empty()
+    let _ = press(mut a, TAB, terminal.MOD_SHIFT)
+    let _ = press(mut a, UP, 0)
+    let _ = press(mut a, DOWN, 0)
+    let _ = press(mut a, DOWN, 0)
+    let _ = press(mut a, ENTER, 0)
+    let _ = press(mut a, DOWN, 0)
+    let _ = press(mut a, ENTER, 0)
+    assert orders(mut a)[0] is .Command { line: "/permission danger-full-access", .. }
+}
+
+test "a mirror that only watches starts and changes nothing" {
+    let a = idle()
+    a.watch_only = true
+    let _ = press(mut a, 'n', CTRL)
+    assert a.notice.contains("only watches")
+    let _ = press(mut a, TAB, terminal.MOD_SHIFT)
+    assert a.panel is .None && a.notice.contains("only watches") && orders(mut a).is_empty()
+}
+
+// ---- What DSH asks ---------------------------------------------------------
+
+test "Enter answers a request, but not in its first moment" {
+    let a = opened()
+    let _ = a.receive(.Asked(read_ask(APPROVAL)))
+    assert a.on_ask
+    let _ = press(mut a, ENTER, 0)
+    assert orders(mut a).is_empty()
+    a.now += 1_000
+    let _ = press(mut a, ENTER, 0)
+    assert orders(mut a) == [.Answer { cookie: "c=1", client: "me", event: "e1", reply: .Allow }]
+    let _ = a.receive(.Answered { event: "e1", why: "Too busy" })
+    assert a.notice.contains("Too busy") && a.asks[0].state is .Asking
+    let _ = press(mut a, DOWN, 0)
+    let _ = press(mut a, ENTER, 0)
+    assert orders(mut a)[0] is .Answer { reply: .Reject, .. }
+    let _ = a.receive(.Answered { event: "e1", why: "" })
+    assert a.asks.is_empty() && !a.on_ask
+}
+
+test "typing never answers a request that needs permission" {
+    let a = asked(APPROVAL)
+    type_text(mut a, "wait")
+    assert !a.on_ask && a.input.text() == "wait"
+    let _ = press(mut a, ENTER, 0)
+    assert orders(mut a)[0] is .Prompt { text: "wait", .. }
+    // Tab goes back to the request.
+    let _ = press(mut a, TAB, 0)
+    assert a.on_ask && a.panel is .None
+    let _ = press(mut a, ESCAPE, 0)
+    assert !a.on_ask && a.asks.len() == 1
+}
+
+test "a request that comes up while a prompt is being written leaves the keyboard alone" {
+    let a = opened()
+    type_text(mut a, "half")
+    let _ = a.receive(.Asked(read_ask(APPROVAL)))
+    assert !a.on_ask
+}
+
+test "a question takes an answer in one's own words" {
+    let a = asked(QUESTIONS)
+    type_text(mut a, "MySQL")
+    let _ = press(mut a, ENTER, 0)
+    assert orders(mut a).is_empty() && a.input.is_empty() && a.asks[0].question().id == "q2"
+    a.now += 1_000
+    let _ = press(mut a, ' ', 0)
+    let _ = press(mut a, ENTER, 0)
+    let want: Vec<Answer> = [Answer { id: "q1", words: "MySQL" }, Answer { id: "q2", picked: ["Auth"] }]
+    assert orders(mut a) == [.Answer { cookie: "c=1", client: "me", event: "e2", reply: .Answers(want) }]
+}
+
+test "a request goes away once someone else answers, and with the connection" {
+    let a = asked(APPROVAL)
+    let _ = a.receive(.AskOver { event: "e1" })
+    assert a.asks.is_empty() && !a.on_ask
+    let b = asked(APPROVAL)
+    let _ = b.receive(.Link { state: .Waiting, why: "x", cookie: "" })
+    assert b.asks.is_empty() && !b.on_ask
+}
+
+test "a request of another session is marked in the list, and a subagent's shows here" {
+    let a = opened()
+    let _ = a.receive(.Asked(Ask { session: "other", ..read_ask(APPROVAL) }))
+    assert a.asked() is .None && a.needs_you("other") && !a.needs_you("main") && a.notice.contains("Session other")
+    let _ = a.receive(.Asked(Ask { session: "kid", event: "e9", ..read_ask(APPROVAL) }))
+    assert a.asked() == .Some(1) && a.needs_you("main") && a.on_ask
+    a.open_session("other")
+    assert a.asked() == .Some(0) && a.on_ask
+}
+
+test "a request of a kind from the future is passed on" {
+    let a = opened()
+    let _ = a.receive(.Asked(read_ask(r#"{"type":"waterfall","event":"future/request","eventId":"e","agentId":"main","request":{}}"#)))
+    assert a.asks.is_empty() && orders(mut a) == [.Answer { cookie: "c=1", client: "me", event: "e", reply: .Pass }]
+}

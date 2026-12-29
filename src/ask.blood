@@ -1,0 +1,229 @@
+/// Something DSH waits for a person to decide: a tool that needs permission, or the model's questions.
+namespace dsh_mirror
+
+/// Where the answer stands. `Asking` ends with an answer or when DSH takes the request back, `Sending`
+/// ends when the call returns, which it does within `CALL_MS`, and a request that is `Done` is dropped.
+@derive(Copy, Eq, Show)
+pub enum AskState { Asking, Sending, Done }
+
+@derive(Copy, Eq, Show)
+pub enum AskEvent {
+    Answered
+    /// The answer didn't get through.
+    Failed
+    Accepted
+    /// Someone else answered, the turn ended or the connection is gone.
+    Withdrawn
+}
+
+/// The only place that decides a move. An event that means nothing in a state leaves it alone.
+pub fn AskState.next(state: AskState, event: AskEvent) -> AskState {
+    match (state, event) {
+        (.Done, _) => .Done,
+        (_, .Withdrawn) => .Done,
+        (.Asking, .Answered) => .Sending,
+        (.Sending, .Failed) => .Asking,
+        (.Sending, .Accepted) => .Done,
+        _ => state,
+    }
+}
+
+@derive(Eq, Show)
+pub struct Choice { pub label: str, pub what: str = "", pub skips: bool = false }
+
+@derive(Eq, Show)
+pub struct Question {
+    pub id: str
+    pub title: str
+    pub text: str
+    pub detail: str = ""
+    pub choices: Vec<Choice> = []
+    /// More than one choice may be picked.
+    pub many: bool = false
+    /// An answer in one's own words will do too.
+    pub free: bool = false
+}
+
+/// The answer to one question. Without a choice and without words, it was skipped.
+@derive(Eq, Show)
+pub struct Answer { pub id: str, pub picked: Vec<str> = [], pub words: str = "" }
+
+/// What goes back to DSH.
+@derive(Eq, Show)
+pub enum Reply {
+    Allow
+    Reject
+    Answers(Vec<Answer>)
+    /// Not for this program. Another client of DSH may know what to do.
+    Pass
+}
+
+@derive(Eq, Show)
+pub struct Ask {
+    /// DSH's names for the request and for this connection. The reply needs both.
+    pub event: str
+    pub client: str
+    pub session: str
+    /// The tool that needs permission, or "" when the model has questions.
+    pub tool: str = ""
+    pub call: str = ""
+    /// Empty for a request of a kind that this program doesn't know.
+    pub questions: Vec<Question>
+    pub state: AskState = .Asking
+    pub answers: Vec<Answer> = []
+    /// The row that Enter picks, and the rows that are ticked.
+    pub cursor: u64 = 0
+    pub ticked: Vec<u64> = []
+}
+
+const ALLOW: str = "Allow once"
+
+/// The question that is open now: the first without an answer, or the last.
+pub fn Ask.question(ask: Ask) -> Question {
+    ask.questions[std.num.min(ask.answers.len(), ask.questions.len() - 1)].clone()
+}
+
+/// Moves the cursor by one row, and around the ends.
+pub fn Ask.step(mut ask: Ask, down: bool) {
+    let rows = ask.question().choices.len()
+    if rows == 0 { return }
+    ask.cursor = (ask.cursor + (if down { 1 } else { rows - 1 })) % rows
+}
+
+/// Ticks the row under the cursor, or takes the tick away.
+pub fn Ask.tick(mut ask: Ask) {
+    let q = ask.question()
+    if !q.many || ask.cursor >= q.choices.len() || q.choices[ask.cursor].skips { return }
+    let row = ask.cursor
+    if ask.ticked.contains(row) { ask.ticked.retain { r => r != row } } else { ask.ticked.push(row) }
+}
+
+/// Takes the choices as the answer, or `words` if there are any. Gives the reply once every question has
+/// its answer.
+pub fn Ask.answer(mut ask: Ask, words: str) -> Option<Reply> {
+    if !(ask.state is .Asking) || ask.questions.is_empty() { return .None }
+    let q = ask.question()
+    let picked: Vec<str> = []
+    let own = words.trim()
+    let on: Option<Choice> = if own.is_empty() && ask.cursor < q.choices.len() { .Some(q.choices[ask.cursor].clone()) } else { .None }
+    let skips = match on { .Some(choice) => choice.skips, .None => false }
+    if q.many && !skips { for row in 0..q.choices.len() { if ask.ticked.contains(row) { picked.push(q.choices[row].label.clone()) } } }
+    if picked.is_empty() && !skips { if on is .Some(choice) { picked.push(choice.label.clone()) } }
+    ask.answers.push(Answer { id: q.id, picked, words: own })
+    ask.cursor = 0
+    ask.ticked = []
+    if ask.answers.len() < ask.questions.len() { return .None }
+    ask.state = ask.state.next(.Answered)
+    if ask.tool.is_empty() { return .Some(.Answers(ask.answers.clone())) }
+    .Some(if ask.answers[0].picked.contains(ALLOW) { .Allow } else { .Reject })
+}
+
+/// The answer didn't get through, so its last part can be given again.
+pub fn Ask.retry(mut ask: Ask) {
+    if !(ask.state is .Sending) { return }
+    ask.state = ask.state.next(.Failed)
+    let _ = ask.answers.pop() catch { std.NotFound { .. } => return }
+}
+
+// ---- Reading ---------------------------------------------------------------
+
+/// One message of the `$events` stream.
+@derive(Eq, Show)
+pub enum HostEvent {
+    /// The stream is open, and this is what DSH calls this end of it.
+    Ready { client: str }
+    Asked(Ask)
+    Withdrawn { event: str }
+    /// Notices for the web page.
+    Other
+}
+
+/// `client` is the name from `Ready`.
+pub fn read_host_event(json: str, client: str) -> HostEvent {
+    let doc = std.json.Doc.parse(json) catch { std.json.Bad { .. } => return .Other }
+    let root = doc.root()
+    match json_text(root, "type") {
+        "ready" => .Ready { client: json_text(root, "clientId") }
+        "cancel" => .Withdrawn { event: json_text(root, "eventId") }
+        "waterfall" => {
+            let ask = Ask { event: json_text(root, "eventId"), client: client.clone(), session: json_text(root, "agentId"), questions: [] }
+            if root.get("request") is .Some(request) {
+                match json_text(root, "event") {
+                    "approval/request" => {
+                        let tool = json_text(request, "toolName")
+                        ask.tool = if tool.is_empty() { "a tool" } else { tool }
+                        ask.call = json_text(request, "callId")
+                        ask.questions = [Question { id: "", title: "DSH wants to run ${ask.tool}", text: read_reason(request), choices: [Choice { label: ALLOW }, Choice { label: "Reject" }] }]
+                    }
+                    "user-questions/request" => { ask.questions = read_questions(request) }
+                    _ => ()
+                }
+            }
+            .Asked(ask)
+        }
+        _ => .Other
+    }
+}
+
+/// Why the tool needs permission, in words for people if DSH has them.
+priv fn read_reason(request: std.json.DocNode) -> str {
+    let shown = match request.get("displayReason") { .Some(all) => json_text(all, "en"), .None => "" }
+    if shown.is_empty() { json_text(request, "reason") } else { shown }
+}
+
+priv fn read_questions(request: std.json.DocNode) -> Vec<Question> {
+    let out: Vec<Question> = []
+    let .Some(list) = request.get("questions") else { return out }
+    let at = list.elems()
+    while at.next(list) is .Some(item) {
+        let intent = match item.get("intent") { .Some(intent) => json_text(intent, "kind"), .None => "" }
+        let choices: Vec<Choice> = []
+        if item.get("options") is .Some(options) {
+            let row = options.elems()
+            while row.next(options) is .Some(option) {
+                choices.push(Choice { label: json_text(option, "label"), what: json_text(option, "description") })
+            }
+        }
+        // A plan or a permission needs a decision.
+        if intent.is_empty() { choices.push(Choice { label: "Skip", what: "Let DSH decide", skips: true }) }
+        let title = json_text(item, "header")
+        out.push(Question {
+            id: json_text(item, "id")
+            title: if title.is_empty() { "DSH has a question" } else { title }
+            text: json_text(item, "question")
+            detail: json_text(item, "detail")
+            choices
+            many: json_flag(item, "multiSelect")
+            free: intent != "approval"
+        })
+    }
+    out
+}
+
+// ---- Writing ---------------------------------------------------------------
+
+pub fn reply_body(rpc_id: str, client: str, event: str, reply: Reply) -> str {
+    call_body(rpc_id, "$$events/result", { mut w =>
+        w.field_str("clientId", client)
+        w.field_str("eventId", event)
+        w.field_object("outcome") { mut w =>
+            w.field_str("kind", if reply is .Pass { "next" } else { "result" })
+            match reply {
+                .Pass => ()
+                .Allow => w.field_str("value", "allowed-once")
+                .Reject => w.field_str("value", "rejected")
+                .Answers(answers) => w.field_object("value") { mut w =>
+                    w.field_array("answers") { mut w =>
+                        for answer in answers {
+                            w.object { mut w =>
+                                w.field_str("id", answer.id)
+                                w.field_array("selected") { mut w => for label in answer.picked { w.str(label) } }
+                                if !answer.words.is_empty() { w.field_str("custom", answer.words) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}

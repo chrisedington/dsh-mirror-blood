@@ -1,0 +1,117 @@
+/// The boxes that open over the screen: commands, permissions and keys.
+namespace dsh_mirror
+
+const PANEL_COLS: u64 = 64
+
+/// The keys that aren't in `ENTRIES`, and what they do.
+const MORE_KEYS: [(str, str); 6] = [
+    ("Enter", "Send the prompt"),
+    ("Alt+Enter", "Start a new line (or Shift+Enter)"),
+    ("↑, ↓", "Go through earlier prompts"),
+    ("Tab", "Answer DSH, or find a session"),
+    ("PgUp, PgDn", "Scroll; the wheel works too"),
+    ("Ctrl+C", "Stop the turn; twice quits"),
+]
+
+pub fn draw_panel(a: App, mut v: tui.View<Msg>, cols: u64, rows: u64) {
+    let width = std.num.min(cols.saturating_sub(2), PANEL_COLS)
+    match a.panel {
+        .Menu => draw_menu(a, mut v, width, rows)
+        .Permissions => {
+            box(mut v, "Permissions", width) { mut v =>
+                v.text("What DSH may do here without asking you", foreground: v.theme().quiet.foreground)
+                v.text("")
+                for i in 0..PRESETS.len {
+                    let p = PRESETS[i].clone()
+                    let now = p.value == a.timeline.permission
+                    tall_row(mut v, p.value, i == a.menu.cursor, "${p.mark} ${p.name}", p.tone, if now { "now " } else { "" }, "  ${p.what}", .PickRow(i))
+                }
+                v.text("")
+                keys(mut v, [("↑↓", "choose"), ("Enter", "apply"), ("Esc", "back")])
+            }
+        }
+        .FullAccess => {
+            box(mut v, "Give DSH full access?", width) { mut v =>
+                paragraph(mut v, "It can then run any command and change any file on this computer, and it won't ask you first. That holds for this session until you change it back.", width)
+                v.text("")
+                menu_row(mut v, "no", a.menu.cursor == 0, "Keep ${preset(a.timeline.permission).name}", 24, "", width - 4, .PickRow(0))
+                menu_row(mut v, "yes", a.menu.cursor == 1, "Give full access", 24, "", width - 4, .PickRow(1))
+                v.text("")
+                keys(mut v, [("↑↓", "choose"), ("Enter", "confirm"), ("Esc", "back")])
+            }
+        }
+        .Help => draw_help(mut v, width)
+        .None | .Sessions => ()
+    }
+}
+
+@inline
+priv fn box(mut v: tui.View<Msg>, title: str, width: u64, body: (mut tui.View<Msg>) -> ()) {
+    tui.kit.modal(mut v, "panel", title, width: .fixed(width.to_u16()), padding: .xy(1, 0)) { mut v => body(mut v) }
+}
+
+priv fn paragraph(mut v: tui.View<Msg>, text: str, width: u64) {
+    let lines: Vec<Line> = []
+    push_text(mut lines, text, width - 2, Look {}, Line {}, 8)
+    for line in lines { draw_line(line, mut v) }
+}
+
+priv fn keys(mut v: tui.View<Msg>, list: Vec<(str, str)>) {
+    let th = v.theme()
+    v.rich { mut v =>
+        for (key, what) in list {
+            v.span(key, tui.Style { foreground: th.quiet.foreground, bold: true })
+            v.span(" $what   ", tui.Style { foreground: th.faint.foreground })
+        }
+    }
+}
+
+priv fn draw_menu(a: App, mut v: tui.View<Msg>, width: u64, rows: u64) {
+    let entries = a.menu_entries()
+    let room = std.num.clamp(rows.saturating_sub(10), 3, 14)
+    let first = a.menu.cursor.saturating_sub(room - 1)
+    let inner = width.saturating_sub(4)
+    box(mut v, "Commands", width) { mut v =>
+        let th = v.theme()
+        v.row(width: .Fill, height: .fixed(1)) { mut v =>
+            v.text("› ", foreground: th.accent.foreground, bold: true)
+            v.text(if a.menu.filter.is_empty() { "Type to search" } else { "${a.menu.filter}▏" }, foreground: if a.menu.filter.is_empty() { th.faint.foreground } else { th.title.foreground })
+        }
+        v.text("")
+        // The box keeps its size while the search narrows the list.
+        v.col(width: .Fill, height: .fixed(room.to_u16()), clip: true) { mut v =>
+            if entries.is_empty() { v.text("  No command matches", foreground: th.quiet.foreground) }
+            for i in first..std.num.min(entries.len(), first + room) {
+                let entry = entries[i].clone()
+                let on = i == a.menu.cursor
+                v.row_keyed(entry.title, width: .Fill, height: .fixed(1), background: if on { th.selected } else { th.overlay }, hover_background: th.raised) { mut v =>
+                    v.text(if on { "› " } else { "  " }, foreground: th.accent.foreground, bold: true)
+                    v.text(ui.tokens.fit(entry.title, inner.saturating_sub(entry.keys.len() + 3), .Right), foreground: if on { th.title.foreground } else { th.text.foreground }, bold: on)
+                    v.spacer(.Fill, .fixed(1))
+                    v.text("${entry.keys} ", foreground: th.faint.foreground)
+                }
+                v.on_click(.PickRow(i))
+            }
+        }
+        v.text("")
+        keys(mut v, [("↑↓", "choose"), ("Enter", "run"), ("Esc", "back")])
+    }
+}
+
+priv fn draw_help(mut v: tui.View<Msg>, width: u64) {
+    box(mut v, "Keys", std.num.min(width, 54)) { mut v =>
+        for (key, what) in MORE_KEYS { key_row(mut v, key, what) }
+        v.text("")
+        for entry in ENTRIES { if entry.letter != 0 || entry.action is .Permissions { key_row(mut v, entry.keys, entry.title) } }
+        v.text("")
+        v.text("Any key closes this", foreground: v.theme().faint.foreground)
+    }
+}
+
+priv fn key_row(mut v: tui.View<Msg>, key: str, what: str) {
+    let th = v.theme()
+    v.row(height: .fixed(1), gap: 2) { mut v =>
+        v.text(key, width: .fixed(11), foreground: th.accent.foreground, bold: true)
+        v.text(what, foreground: th.text.foreground)
+    }
+}

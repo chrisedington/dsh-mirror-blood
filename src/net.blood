@@ -1,5 +1,5 @@
-/// The two background tasks that talk to DSH. One keeps the WebSocket open and follows a session. The
-/// other makes the unary calls, so that a slow call never holds up the live view.
+/// The background tasks that talk to DSH. One keeps the WebSocket open and follows a session. The others
+/// make the unary calls, so that a slow call never holds up the live view.
 namespace dsh_mirror
 
 /// What the screen asks the tasks to do.
@@ -10,8 +10,16 @@ pub enum Order {
     Prompt { cookie: str, session: str, request: str, mode: PromptMode, text: str }
     Cancel { cookie: str, session: str }
     Older { cookie: str, session: str, parent: str, before: u64 }
-    /// Puts DSH's address on the clipboard. The screen does this one itself.
-    CopyAddress { url: str }
+    /// Starts a session in the folder `cwd`.
+    Create { cookie: str, cwd: str }
+    /// Runs a slash command. If DSH doesn't know it, `line` goes in as a prompt. `request` is "" for a
+    /// command that nobody typed.
+    Command { cookie: str, session: str, request: str, mode: PromptMode, line: str }
+    Answer { cookie: str, client: str, event: str, reply: Reply }
+    /// Puts text on the clipboard. The screen does this one itself.
+    Copy { text: str }
+    /// Shows DSH's page in the browser. `run_opener` does this one.
+    OpenWeb { url: str }
 }
 
 /// What the tasks tell the screen, and what a click on the screen means.
@@ -24,6 +32,15 @@ pub enum Msg {
     /// DSH ended the stream of `session`.
     StreamClosed { session: str, why: str }
     PromptRefused { request: str, why: str }
+    /// DSH started the session `id`, or said why not.
+    Created { id: str, why: str }
+    /// A slash command ran. `why` says what went wrong.
+    CommandDone { request: str, why: str }
+    Asked(Ask)
+    /// DSH no longer waits for the answer to `event`.
+    AskOver { event: str }
+    /// The answer to `event` arrived, or `why` it didn't.
+    Answered { event: str, why: str }
     /// A page of older messages, or why there is none.
     Older { session: str, page: str, why: str }
     /// The DSH that this program started is up.
@@ -31,6 +48,11 @@ pub enum Msg {
     HostFailed { why: str }
     Problem(str)
     OpenSession(str)
+    /// A click on something that also has a key.
+    Run(Action)
+    /// A click on a row of the menu that is open, or of the request that waits.
+    PickRow(u64)
+    PickChoice(u64)
 }
 
 /// The host can't be used right now. `refused` means that the token is no longer good.
@@ -38,8 +60,12 @@ struct LinkError { why: str, refused: bool = false }
 
 /// How long the stream task waits for a frame before it looks at its orders again.
 const POLL_MS: u64 = 80
+/// `run_link`, and `run_calls` twice. Each takes the address once.
+pub const NETWORK_TASKS: u64 = 3
 const CONNECT_MS: u64 = 10_000
 const CALL_MS: u64 = 20_000
+/// DSH answers a command once it is done, and compacting a long session takes the model a while.
+const COMMAND_MS: u64 = 600_000
 const SEND_MS: u64 = 5_000
 /// One frame can hold a whole session, with every tool result in it.
 const MAX_FRAME_BYTES: u64 = 64 * 1024 * 1024
@@ -82,8 +108,9 @@ priv fn call(target: Target, cookie: str, method: str, rpc_id: str, body: str) -
     let req = http.ClientRequest.post(target.api_url(method)).with_header("Cookie", cookie) catch {
         _ => fail BadReply { why: "the cookie from DSH can't be sent back" }
     }
+    let total_ms = if method == "commands/execute" { COMMAND_MS } else { CALL_MS }
     let reply = http.Client.execute(
-        req.with_json_body(body).with_timeout(http.ClientTimeout { total_ms: CALL_MS }),
+        req.with_json_body(body).with_timeout(http.ClientTimeout { total_ms }),
     ) catch { e => fail BadReply { why: explain_client(e) } }
     if !reply.is_ok() { fail BadReply { why: "DSH answered with HTTP ${reply.status}" } }
     let text = reply.text() catch { _ => fail BadReply { why: "the reply isn't text" } }
@@ -98,47 +125,75 @@ pub fn tell(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) 
 
 // ---- Unary calls -----------------------------------------------------------
 
-/// Runs until `orders` is closed.
+/// Makes one call and gives its value, or says in words for people why there is none.
+priv fn attempt(target: Target, cookie: str, method: str, rpc_id: str, body: str) -> Result<str, str> needs { http.Client } {
+    try { .Ok(call(target, cookie, method, rpc_id, body)?) } catch {
+        Refusal { message, .. } => .Err(message)
+        BadReply { why } => .Err(why)
+    }
+}
+
+/// Why a call that DSH has to accept didn't work, or "".
+priv fn unaccepted(result: Result<str, str>, otherwise: str) -> str {
+    match result {
+        .Ok(value) => if read_accepted(value) { "" } else { otherwise.clone() }
+        .Err(why) => why.clone()
+    }
+}
+
+/// Carries out its orders one after the other until `orders` is closed. Two of these run: one for what is
+/// said to a session, which has to stay in order, and one for the rest, which shouldn't wait for it.
 pub fn run_calls(targets: std.sync.Channel<Target>, seed: u64, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { http.Client, std.sys.Clock, terminal.TermWakeSys } {
     let target = targets.recv() catch { std.sync.ChannelClosed => return }
     let ids = Ids.new(seed, wall_ms())
     loop {
         let order = orders.recv() catch { std.sync.ChannelClosed => break }
+        let id = ids.next()
         match order {
             .List { cookie } => list_sessions(target, mut ids, cookie, inbox, waker)
             .Prompt { cookie, session, request, mode, text } => {
-                let id = ids.next()
-                let why = try {
-                    let value = call(target, cookie, "session/prompt", id, prompt_body(id, session, request, mode, text))?
-                    if read_accepted(value) { "" } else { "DSH didn't accept the prompt" }
-                } catch {
-                    Refusal { message, .. } => message
-                    BadReply { why } => why
-                }
+                let why = unaccepted(attempt(target, cookie, "session/prompt", id, prompt_body(id, session, request, mode, text)), "DSH didn't accept the prompt")
                 if !why.is_empty() { tell(inbox, waker, .PromptRefused { request, why }) }
             }
-            .Cancel { cookie, session } => {
-                let id = ids.next()
-                let why = try {
-                    let value = call(target, cookie, "session/cancel", id, cancel_body(id, session))?
-                    if read_accepted(value) { "" } else { "DSH didn't cancel the turn" }
-                } catch {
-                    Refusal { message, .. } => message
-                    BadReply { why } => why
+            .Command { cookie, session, request, mode, line } => {
+                match attempt(target, cookie, "commands/execute", id, command_body(id, session, line)) {
+                    .Err(why) => tell(inbox, waker, .CommandDone { request, why })
+                    .Ok(value) => match read_command_result(value) {
+                        .Done { .. } => tell(inbox, waker, .CommandDone { request, why: "" })
+                        .Failed { text } => tell(inbox, waker, .CommandDone { request, why: text })
+                        .Unknown => {
+                            let next = ids.next()
+                            let why = unaccepted(attempt(target, cookie, "session/prompt", next, prompt_body(next, session, request, mode, line)), "DSH didn't accept the prompt")
+                            if !why.is_empty() { tell(inbox, waker, .PromptRefused { request, why }) }
+                        }
+                    }
                 }
+            }
+            .Cancel { cookie, session } => {
+                let why = unaccepted(attempt(target, cookie, "session/cancel", id, cancel_body(id, session)), "DSH didn't cancel the turn")
                 if !why.is_empty() { tell(inbox, waker, .Problem("Couldn't cancel: $why")) }
             }
             .Older { cookie, session, parent, before } => {
-                let id = ids.next()
-                let why = ""
-                let page = try { call(target, cookie, "session/events", id, older_body(id, session, parent, before))? } catch {
-                    Refusal { message, .. } => { why = message; "" }
-                    BadReply { why: reason } => { why = reason; "" }
+                match attempt(target, cookie, "session/events", id, older_body(id, session, parent, before)) {
+                    .Ok(page) => tell(inbox, waker, .Older { session, page, why: "" })
+                    .Err(why) => tell(inbox, waker, .Older { session, page: "", why })
                 }
-                tell(inbox, waker, .Older { session, page, why })
             }
-            .Follow { .. } | .CopyAddress { .. } => ()
+            .Create { cookie, cwd } => {
+                match attempt(target, cookie, "session/create", id, create_body(id, cwd)) {
+                    .Ok(value) => {
+                        let made = read_created(value)
+                        tell(inbox, waker, .Created { id: made, why: if made.is_empty() { "DSH didn't name the new session" } else { "" } })
+                    }
+                    .Err(why) => tell(inbox, waker, .Created { id: "", why })
+                }
+            }
+            .Answer { cookie, client, event, reply } => {
+                let why = match attempt(target, cookie, "$$events/result", id, reply_body(id, client, event, reply)) { .Ok(_) => "", .Err(why) => why }
+                tell(inbox, waker, .Answered { event, why })
+            }
+            .Follow { .. } | .Copy { .. } | .OpenWeb { .. } => ()
         }
     }
 }
@@ -173,8 +228,9 @@ priv fn list_sessions(target: Target, mut ids: Ids, cookie: str, inbox: std.sync
 
 // ---- The live stream -------------------------------------------------------
 
-/// Keeps the connection up, and tries again after every loss, until `orders` is closed.
-pub fn run_link(targets: std.sync.Channel<Target>, seed: u64, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+/// Keeps the connection up, and tries again after every loss, until `orders` is closed. With `answers`,
+/// DSH also sends what it needs a person to decide.
+pub fn run_link(targets: std.sync.Channel<Target>, seed: u64, answers: bool, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, terminal.TermWakeSys } {
     let target = targets.recv() catch { std.sync.ChannelClosed => return }
     let ids = Ids.new(seed, wall_ms())
@@ -192,7 +248,7 @@ pub fn run_link(targets: std.sync.Channel<Target>, seed: u64, orders: std.sync.C
                     opened = true
                     state = state.next(.Opened)
                     tell(inbox, waker, .Link { state, why: "", cookie })
-                    follow(mut conn, mut ids, orders, inbox, waker)?
+                    follow(mut conn, mut ids, answers, orders, inbox, waker)?
                     .Quit
                 } catch {
                     LinkError { why, refused } => {
@@ -242,10 +298,14 @@ priv fn open_socket(target: Target, cookie: str) -> http.WsConn
 }
 
 /// Follows one session at a time. Ends without a failure once `orders` is closed.
-priv fn follow(mut conn: http.WsConn, mut ids: Ids, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
+priv fn follow(mut conn: http.WsConn, mut ids: Ids, answers: bool, orders: std.sync.Channel<Order>, inbox: std.sync.Channel<Msg>, waker: terminal.Waker)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, terminal.TermWakeSys } fails { LinkError } {
     let stream = ""
     let watching = ""
+    let events = ids.next()
+    // DSH's name for this connection. An answer has to give it.
+    let client = ""
+    if answers { send(mut conn, events_message(events))? }
     loop {
         let next = orders.try_recv()
         if next is .Err(.Closed) { break }
@@ -264,7 +324,16 @@ priv fn follow(mut conn: http.WsConn, mut ids: Ids, orders: std.sync.Channel<Ord
             .None => fail LinkError { why: "DSH closed the connection" }
             .Some(.Message(.Text(text))) => match read_stream_message(text) {
                 .Item { id, value } => {
-                    if id == stream { tell(inbox, waker, .Frame { session: watching.clone(), json: value }) }
+                    if id == stream {
+                        tell(inbox, waker, .Frame { session: watching.clone(), json: value })
+                    } else if id == events {
+                        match read_host_event(value, client) {
+                            .Ready { client: name } => { client = name }
+                            .Asked(ask) => tell(inbox, waker, .Asked(ask))
+                            .Withdrawn { event } => tell(inbox, waker, .AskOver { event })
+                            .Other => ()
+                        }
+                    }
                 }
                 .End { id } => {
                     if id == stream { tell(inbox, waker, .StreamClosed { session: watching.clone(), why: "" }) }

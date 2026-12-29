@@ -15,7 +15,7 @@ test "the screen shows the session, wide and narrow" {
     assert wide.contains("▌ Check it")
     let narrow = screen(mut a, 60, 20)
     assert narrow.contains("Check it") && !narrow.contains("Kid")
-    a.browsing = true
+    a.panel = .Sessions
     assert screen(mut a, 60, 20).contains("Kid")
     // Too small to be useful, but it must not crash.
     for size in [1u16, 5, 12] { let _ = screen(mut a, size, size) }
@@ -52,11 +52,98 @@ test "a DSH that didn't start says why, in full" {
     assert shown.contains("DSH isn't running") && shown.contains("--port 0") && shown.contains("DSH stopped")
 }
 
-test "the sidebar shows todos, the goal and how full the context is" {
+test "the screen shows todos, the goal and how full the context is" {
     let a = opened()
     let _ = a.receive(.Frame { session: "main", json: r#"{"type":"snapshot","header":{"cwd":"/work/app"},"projections":{"values":{"goal":{"goal":{"objective":"Ship it"}},"contextPressure":{"pressureTokens":32000,"contextWindow":128000},"todos":[{"content":"Verify","status":"completed"},{"content":"Publish","status":"in_progress"},{"content":"Tag"}]}},"records":[]}"# })
     let shown = screen(mut a, 120, 34)
-    for part in ["TODOS", "1/3", "✓ Verify", "◐ Publish", "○ Tag", "GOAL", "Ship it", "CONTEXT", "32k of 128k", "━━━━", "/work/app"] { assert shown.contains(part) }
+    for part in ["TODOS", "1/3", "✓ Verify", "◐ Publish", "○ Tag", "GOAL", "Ship it", "active", "CONTEXT", "32k of 128k", "━━━━", "/work/app"] { assert shown.contains(part) }
+}
+
+test "the goal says how it is going" {
+    let a = opened()
+    let goal = Goal { text: "Ship it", round: 3, rounds: 256 }
+    a.timeline.goal = .Some(goal.clone())
+    let wide = screen(mut a, 120, 30)
+    assert wide.contains("GOAL  Ship it") && wide.contains("round 3 of 256") && wide.contains("active")
+    let narrow = screen(mut a, 40, 20)
+    assert narrow.contains("Ship it") && narrow.contains("active") && !narrow.contains("round")
+    a.timeline.goal = .Some(Goal { phase: .Blocked, why: "No API key", ..goal.clone() })
+    assert screen(mut a, 120, 30).contains("No API key") && screen(mut a, 120, 30).contains("blocked")
+    a.timeline.goal = .Some(Goal { phase: .Complete, text: "A very long goal ".repeat(20), ..goal.clone() })
+    assert screen(mut a, 50, 20).contains("reached")
+}
+
+test "the footer shows the permissions and the keys that fit" {
+    let a = opened()
+    a.timeline.permission = "workspace-write"
+    let wide = screen(mut a, 120, 30)
+    assert wide.contains("◈ Workspace Write") && wide.contains("Ctrl+N new") && wide.contains("Ctrl+O browser")
+    assert screen(mut a, 44, 20).contains("◈ Workspace Write")
+    a.notice = "Copied the last answer"
+    assert screen(mut a, 120, 30).contains("◈ Workspace Write   Copied the last answer")
+    a.notice = ""
+    let _ = press(mut a, terminal.KEY_TAB, terminal.MOD_SHIFT)
+    let menu = screen(mut a, 100, 30)
+    for part in ["Permissions", "Read Only", "Workspace Write", "Full Access", "now", "Never asks"] { assert menu.contains(part) }
+    let _ = press(mut a, terminal.KEY_DOWN, 0)
+    let _ = press(mut a, terminal.KEY_ENTER, 0)
+    let sure = screen(mut a, 100, 30)
+    assert sure.contains("Give DSH full access?") && sure.contains("Keep Workspace Write") && sure.contains("any command")
+}
+
+test "a request shows what it is about, wide and narrow" {
+    let a = opened()
+    let _ = a.receive(.Frame { session: "main", json: event(6, "tool/call", r#"{"callId":"c7","name":"bash","arguments":"{\"command\":\"rm -rf build\",\"description\":\"Tidy up\"}"}"#) })
+    let _ = a.receive(.Asked(Ask { call: "c7", ..read_ask(APPROVAL) }))
+    for size in [(120u16, 30u16), (44, 24)] {
+        let shown = screen(mut a, size.0, size.1)
+        for part in ["DSH wants to run bash", "rm -rf build", "› Allow once", "Reject", "Enter answer", "needs you"] { assert shown.contains(part) }
+    }
+    for size in [1u16, 6, 10, 14] { let _ = screen(mut a, size, size) }
+    let _ = a.receive(.AskOver { event: "e1" })
+    // Nobody allows something without knowing that they don't see all of it.
+    let long = "echo fine; ".repeat(400)
+    let _ = a.receive(.Frame { session: "main", json: event(7, "tool/call", r#"{"callId":"c8","name":"bash","arguments":"{\"command\":\"LONG\"}"}"#.replace("LONG", long)) })
+    let _ = a.receive(.Asked(Ask { call: "c8", ..read_ask(APPROVAL) }))
+    for size in [(120u16, 30u16), (44, 24)] {
+        let shown = screen(mut a, size.0, size.1)
+        for part in ["more lines", "Ctrl+O", "› Allow once", "Reject"] { assert shown.contains(part) }
+    }
+    let tiny = screen(mut a, 44, 16)
+    assert tiny.contains("more lines") && tiny.contains("› Allow once") && tiny.contains("1 of 2")
+    let _ = a.receive(.AskOver { event: "e1" })
+    let _ = a.receive(.Asked(Ask { session: "kid", call: "c9", ..read_ask(APPROVAL) }))
+    let kid = screen(mut a, 120, 30)
+    assert kid.contains("Open it with Ctrl+B to see what it will run") && kid.contains("from ")
+    let _ = a.receive(.AskOver { event: "e1" })
+    let _ = a.receive(.Asked(read_ask(QUESTIONS)))
+    let shown = screen(mut a, 100, 30)
+    for part in ["Database", "1 of 2", "Which database?", "Postgres", "Solid", "Skip", "Or answer in your own words here"] { assert shown.contains(part) }
+}
+
+test "a long list of choices follows the cursor" {
+    let a = opened()
+    let choices: Vec<Choice> = []
+    for i in 0..20 { choices.push(Choice { label: "Choice $i", what: "What this choice means, in rather more words than fit beside it" }) }
+    let ask = read_ask(QUESTIONS)
+    ask.questions = [Question { choices, ..ask.questions[0].clone() }]
+    let _ = a.receive(.Asked(ask))
+    let top = screen(mut a, 60, 24)
+    assert top.contains("› Choice 0") && top.contains("1 of 20") && !top.contains("Choice 19")
+    for _ in 0..19 { let _ = press(mut a, terminal.KEY_DOWN, 0) }
+    let end = screen(mut a, 60, 24)
+    assert end.contains("› Choice 19") && end.contains("20 of 20") && !end.contains("Choice 0")
+}
+
+test "the menu and the keys fit on a phone" {
+    let a = opened()
+    let _ = press(mut a, 'p', terminal.MOD_CTRL)
+    assert screen(mut a, 100, 30).contains("Start a new session") && screen(mut a, 44, 20).contains("Start a new session")
+    type_text(mut a, "zzzz")
+    assert screen(mut a, 100, 30).contains("No command matches")
+    let _ = a.run(.Help)
+    let keys = screen(mut a, 100, 40)
+    for part in ["Go through earlier prompts", "Ctrl+N", "Shift+Tab", "Open DSH in the browser"] { assert keys.contains(part) }
 }
 
 test "figures stay short" {

@@ -1,0 +1,49 @@
+/// What DSH works towards by itself, round after round.
+namespace dsh_mirror
+
+/// Where the goal stands. DSH decides, and this program only shows it.
+@derive(Copy, Eq, Show)
+pub enum GoalPhase { Active, Paused, Blocked, Complete }
+
+@derive(Eq, Show)
+pub struct Goal {
+    pub text: str
+    pub phase: GoalPhase = .Active
+    pub round: u64 = 0
+    /// DSH stops after this many.
+    pub rounds: u64 = 0
+    /// What blocks it, or "".
+    pub why: str = ""
+}
+
+/// The goal in a snapshot or a `goal/change` event. Neither has one once it is cleared.
+pub fn read_goal(node: std.json.DocNode) -> Option<Goal> {
+    let goal = node.get("goal")?
+    let text = json_text(goal, "objective")
+    if text.is_empty() { return .None }
+    let phase: GoalPhase = match json_text(goal, "phase") {
+        "paused" => .Paused
+        "blocked" => .Blocked
+        "complete" => .Complete
+        _ => .Active
+    }
+    let why = match goal.get("blockedReason") { .Some(reason) => json_text(reason, "message"), .None => "" }
+    .Some(Goal { text, phase, round: json_count(node, "roundsStarted"), rounds: json_count(goal, "maxGoalRounds"), why })
+}
+
+/// The mark, the word and the colour for where the goal stands.
+pub fn GoalPhase.look(phase: GoalPhase) -> (str, str, Tone) {
+    match phase {
+        .Active => ("◎", "active", .Accent)
+        .Paused => ("‖", "paused", .Quiet)
+        .Blocked => ("▲", "blocked", .Warn)
+        .Complete => ("✓", "reached", .Good)
+    }
+}
+
+/// How far it is, such as "round 3 of 256", or why it stands still.
+pub fn Goal.progress(g: Goal) -> str {
+    if !g.why.is_empty() { return one_line(g.why) }
+    if g.round == 0 { return "" }
+    if g.rounds == 0 { "round ${g.round}" } else { "round ${g.round} of ${g.rounds}" }
+}

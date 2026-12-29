@@ -1,0 +1,83 @@
+namespace dsh_mirror
+
+const APPROVAL: str = r#"{"type":"waterfall","event":"approval/request","eventId":"e1","agentId":"main","request":{"toolName":"bash","callId":"c1","reason":"escalate","displayReason":{"en":"Allow this with workspace-write"}}}"#
+const QUESTIONS: str = r#"{"type":"waterfall","event":"user-questions/request","eventId":"e2","agentId":"main","request":{"questions":[{"id":"q1","question":"Which database?","header":"Database","options":[{"label":"Postgres","description":"Solid"},{"label":"SQLite"}]},{"id":"q2","question":"Which extras?","multiSelect":true,"options":[{"label":"Auth"},{"label":"Mail"}]}]}}"#
+
+fn read_ask(json: str) -> Ask {
+    match read_host_event(json, "me") {
+        .Asked(ask) => ask
+        _ => Ask { event: "", client: "", session: "", questions: [] }
+    }
+}
+
+test "AskState.next allows exactly these moves" {
+    let states: Vec<AskState> = [.Asking, .Sending, .Done]
+    let events: Vec<AskEvent> = [.Answered, .Failed, .Accepted, .Withdrawn]
+    let moves: Vec<(AskState, AskEvent, AskState)> = [
+        (.Asking, .Answered, .Sending),
+        (.Asking, .Withdrawn, .Done),
+        (.Sending, .Failed, .Asking),
+        (.Sending, .Accepted, .Done),
+        (.Sending, .Withdrawn, .Done),
+    ]
+    for state in states {
+        for event in events {
+            let want = state
+            for m in moves { if m.0 == state && m.1 == event { want = m.2 } }
+            assert state.next(event) == want
+        }
+    }
+}
+
+test "a tool that needs permission is allowed once or rejected" {
+    let ask = read_ask(APPROVAL)
+    assert ask.tool == "bash" && ask.call == "c1" && ask.client == "me" && ask.session == "main"
+    assert ask.question().text == "Allow this with workspace-write" && !ask.question().free
+    let no = ask.clone()
+    assert ask.answer("") == .Some(.Allow) && ask.state is .Sending
+    // It is on its way, so a second Enter does nothing.
+    assert ask.answer("") is .None
+    ask.retry()
+    assert ask.state is .Asking && ask.answers.is_empty()
+    no.step(true)
+    assert no.answer("") == .Some(.Reject)
+}
+
+test "questions are answered one after the other" {
+    let ask = read_ask(QUESTIONS)
+    assert ask.question().title == "Database" && ask.question().choices.len() == 3
+    ask.step(true)
+    assert ask.answer("") is .None && ask.cursor == 0
+    assert ask.question().many
+    ask.tick()
+    ask.step(true)
+    ask.tick()
+    ask.tick()
+    let want: Vec<Answer> = [Answer { id: "q1", picked: ["SQLite"] }, Answer { id: "q2", picked: ["Auth"], words: "and logs" }]
+    assert ask.answer(" and logs ") == .Some(.Answers(want))
+}
+
+test "a question can be skipped or answered in one's own words" {
+    let ask = read_ask(QUESTIONS)
+    // Up from the first row goes to the last one, which skips.
+    ask.step(false)
+    assert ask.question().choices[ask.cursor].skips
+    let _ = ask.answer("")
+    let want: Vec<Answer> = [Answer { id: "q1" }, Answer { id: "q2", words: "None" }]
+    assert ask.answer("None") == .Some(.Answers(want))
+}
+
+test "read_host_event knows its messages and passes on the rest" {
+    assert read_host_event(r#"{"type":"ready","clientId":"c"}"#, "") == .Ready { client: "c" }
+    assert read_host_event(r#"{"type":"cancel","eventId":"e"}"#, "") == .Withdrawn { event: "e" }
+    assert read_host_event(r#"{"type":"emit","event":"x","args":[]}"#, "") == .Other && read_host_event("nonsense", "") == .Other
+    assert read_ask(r#"{"type":"waterfall","event":"future/request","eventId":"e","agentId":"s","request":{}}"#).questions.is_empty()
+}
+
+test "reply_body has exactly the fields that DSH takes" {
+    let body = reply_body("r", "c", "e", .Allow)
+    assert body == r#"{"type":"client-request","rpcId":"r","method":"$events/result","payload":{"args":{"clientId":"c","eventId":"e","outcome":{"kind":"result","value":"allowed-once"}}}}"#
+    assert reply_body("r", "c", "e", .Pass).contains(r#""outcome":{"kind":"next"}"#)
+    let answers: Vec<Answer> = [Answer { id: "q", picked: ["A"] }, Answer { id: "p", words: "Hm" }]
+    assert reply_body("r", "c", "e", .Answers(answers)).contains(r#"{"answers":[{"id":"q","selected":["A"]},{"id":"p","selected":[],"custom":"Hm"}]}"#)
+}

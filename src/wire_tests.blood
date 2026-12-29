@@ -52,3 +52,16 @@ test "read_stream_message ignores what it doesn't know" {
     assert read_stream_message(r#"{"type":"hello"}"#) == .Other
     assert read_stream_message("not json") == .Other
 }
+
+test "command_body and create_body have exactly the fields that DSH takes" {
+    assert command_body("r", "s1", "/goal pause") == r#"{"type":"client-request","rpcId":"r","method":"commands/execute","payload":{"args":{"agentId":"s1","line":"/goal pause","submittedAttachments":[]}}}"#
+    assert create_body("r", "/w") == r#"{"type":"client-request","rpcId":"r","method":"session/create","payload":{"args":{"request":{"cwd":"/w"}}}}"#
+    assert read_created(r#"{"sessionId":"session-1","agentPreset":"standard"}"#) == "session-1" && read_created("null").is_empty()
+    assert events_message("st") == r#"{"type":"open","streamId":"st","endpoint":"$events","payload":{"args":{}}}"#
+}
+
+test "read_command_result tells a command from a prompt that only looks like one" {
+    assert read_command_result(r#"{"commandId":"c","result":{"kind":"success","text":"Goal paused"}}"#) == .Done { text: "Goal paused" }
+    assert read_command_result(r#"{"commandId":"c","result":{"kind":"error","text":"unknown preset"}}"#) == .Failed { text: "unknown preset" }
+    assert read_command_result("null") == .Unknown
+}

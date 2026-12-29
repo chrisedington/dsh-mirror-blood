@@ -1,7 +1,7 @@
 /// `dsh-mirror-blood`: follows DeepSeek Harness sessions in the terminal and sends prompts to them.
 namespace dsh_mirror
 
-const VERSION: str = "0.2.0"
+const VERSION: str = "0.3.0"
 const USAGE: str = "Usage: dsh-mirror-blood [options]
 
 Follows your DeepSeek Harness sessions in this terminal and sends prompts to them.
@@ -12,7 +12,7 @@ It starts DSH for you in this folder, and stops it when you quit. Your sessions 
                       the same, and other users can't see that one in `ps`.
   -p, --port PORT     The port for the DSH it starts; 0 takes any that is free
   -s, --session ID    Open this session, by its ID or the start of it
-  -r, --read-only     Only watch: no prompts, and no stopping a turn
+  -r, --read-only     Only watch: no prompts, no answers, no stopping a turn
   -h, --help          Show this help
   -V, --version       Show the version
 
@@ -136,17 +136,23 @@ priv fn mirror(options: Options, host: HostOptions, seed: u64) -> u8
     defer std.sync.Channel.release(inbox)
     let link_orders = std.sync.Channel.unbounded<Order>()
     defer std.sync.Channel.release(link_orders)
+    // What is said to a session, and every other call.
+    let talk_orders = std.sync.Channel.unbounded<Order>()
+    defer std.sync.Channel.release(talk_orders)
     let call_orders = std.sync.Channel.unbounded<Order>()
     defer std.sync.Channel.release(call_orders)
-    // Both network tasks wait for the address here.
-    let targets = std.sync.Channel.new<Target>(2)
+    // The network tasks wait for the address here.
+    let targets = std.sync.Channel.new<Target>(NETWORK_TASKS)
     defer std.sync.Channel.release(targets)
     let stop_host = std.sync.Channel.new<u8>(1)
     defer std.sync.Channel.release(stop_host)
+    // Addresses to show in the browser.
+    let pages = std.sync.Channel.unbounded<str>()
+    defer std.sync.Channel.release(pages)
     let waker = wake.waker()
     let own_host = options.url.is_empty()
     if !own_host {
-        for _ in 0..2 {
+        for _ in 0..NETWORK_TASKS {
             let target = Target.parse(options.url) catch { BadTarget { .. } => break }
             let _ = targets.try_send(target)
         }
@@ -154,26 +160,32 @@ priv fn mirror(options: Options, host: HostOptions, seed: u64) -> u8
     let app = App.new(options.url, options.session, Ids.new(seed, wall_ms()))
     app.watch_only = options.watch_only
     app.here = host.cwd.clone()
+    app.no_browser = no_browser(std.os.target(), has_env("SSH_CONNECTION"), has_env("DISPLAY") || has_env("WAYLAND_DISPLAY"))
     let mux = caps.mux
+    let watch_only = options.watch_only
     scope {
-        let link = fork { run_link(targets, seed ^ 1, link_orders, inbox, waker) }
+        let link = fork { run_link(targets, seed ^ 1, !watch_only, link_orders, inbox, waker) }
         let calls = fork { run_calls(targets, seed ^ 2, call_orders, inbox, waker) }
+        let talk = fork { run_calls(targets, seed ^ 3, talk_orders, inbox, waker) }
+        let opener = fork { run_opener(pages, inbox, waker) }
         let hosting = fork { if own_host { run_host(host, stop_host, targets, inbox, waker) } }
         let status = tui.run(
             mut rt, mut app, config, wake, inbox,
-            { mut a, mut v => { a.tick(wall_ms()); let _ = post(mut a, .None, mux, link_orders, call_orders); draw(mut a, mut v) } },
-            { mut a, move msg => post(mut a, a.receive(move msg), mux, link_orders, call_orders) },
-            { mut a, ev, bytes => post(mut a, a.handle(ev, bytes), mux, link_orders, call_orders) },
+            { mut a, mut v => { a.tick(wall_ms()); let _ = post(mut a, .None, mux, link_orders, call_orders, talk_orders, pages); draw(mut a, mut v) } },
+            { mut a, move msg => post(mut a, a.receive(move msg), mux, link_orders, call_orders, talk_orders, pages) },
+            { mut a, ev, bytes => post(mut a, a.handle(ev, bytes), mux, link_orders, call_orders, talk_orders, pages) },
         )
         // The closed channels tell the tasks to end, once they have carried out the orders they have.
         std.sync.Channel.close(inbox)
         std.sync.Channel.close(link_orders)
         std.sync.Channel.close(call_orders)
+        std.sync.Channel.close(talk_orders)
+        std.sync.Channel.close(pages)
         // A host that hangs would hold them up until their request times out. The terminal is already
         // restored, so leave without them.
         let code: u8 = if status == 0 { 0 } else { 1 }
         let sent_by = std.sys.Clock.now() + QUIT_GRACE_NS
-        while !(std.tasks.Task.is_finished(link) && std.tasks.Task.is_finished(calls)) && std.sys.Clock.now() < sent_by {
+        while !(std.tasks.Task.is_finished(link) && std.tasks.Task.is_finished(calls) && std.tasks.Task.is_finished(talk)) && std.sys.Clock.now() < sent_by {
             std.sys.Clock.sleep(std.time.millis(10))
         }
         std.sync.Channel.close(targets)
@@ -181,26 +193,39 @@ priv fn mirror(options: Options, host: HostOptions, seed: u64) -> u8
         if own_host && !std.tasks.Task.is_finished(hosting) { std.sys.Stdio.eprintln("Stopping DSH. Your sessions are kept.") }
         let stopped_by = std.sys.Clock.now() + HOST_GRACE_NS
         while !std.tasks.Task.is_finished(hosting) && std.sys.Clock.now() < stopped_by { std.sys.Clock.sleep(std.time.millis(10)) }
-        if !(std.tasks.Task.is_finished(link) && std.tasks.Task.is_finished(calls) && std.tasks.Task.is_finished(hosting)) { std.os.exit(code) }
+        if !(std.tasks.Task.is_finished(link) && std.tasks.Task.is_finished(calls) && std.tasks.Task.is_finished(talk) && std.tasks.Task.is_finished(opener) && std.tasks.Task.is_finished(hosting)) { std.os.exit(code) }
         std.tasks.Task.join_ok(move link)
         std.tasks.Task.join_ok(move calls)
+        std.tasks.Task.join_ok(move talk)
+        std.tasks.Task.join_ok(move opener)
         std.tasks.Task.join_ok(move hosting)
         code
     }
 }
 
 /// Hands the app's orders to whoever carries them out.
-priv fn post(mut a: App, action: tui.Action, mux: terminal.Mux, link_orders: std.sync.Channel<Order>, call_orders: std.sync.Channel<Order>) -> tui.Action
-    needs { std.sys.Stdio } {
+priv fn post(
+    mut a: App,
+    action: tui.Action,
+    mux: terminal.Mux,
+    link_orders: std.sync.Channel<Order>,
+    call_orders: std.sync.Channel<Order>,
+    talk_orders: std.sync.Channel<Order>,
+    pages: std.sync.Channel<str>,
+) -> tui.Action needs { std.sys.Stdio } {
     for order in std.mem.replace(mut a.outbox, []) {
         match order {
             .Follow { .. } => { let _ = link_orders.try_send(order.clone()) }
-            .CopyAddress { url } => {
+            .OpenWeb { url } => { let _ = pages.try_send(url.clone()) }
+            .Copy { text } => {
                 let out = std.bytes.Bytes.new()
-                if terminal.write_clipboard_target(mut out, .Clipboard, url, mux) { std.sys.Stdio.write_out(out) ?? () }
+                if terminal.write_clipboard_target(mut out, .Clipboard, text, mux) { std.sys.Stdio.write_out(out) ?? () }
             }
+            .Prompt { .. } | .Command { .. } => { let _ = talk_orders.try_send(order.clone()) }
             _ => { let _ = call_orders.try_send(order.clone()) }
         }
     }
     action
 }
+
+priv fn has_env(name: str) -> bool needs { std.sys.Env } { !(std.sys.Env.var(name) ?? "").is_empty() }

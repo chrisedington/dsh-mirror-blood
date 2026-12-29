@@ -5,11 +5,27 @@ namespace dsh_mirror
 /// How often the session list is read again.
 const LIST_EVERY_MS: u64 = 3_000
 
+/// What has the keyboard instead of the prompt.
+@derive(Copy, Eq, Show)
+pub enum Panel {
+    None
+    /// The session list, which `finder` searches.
+    Sessions
+    /// The commands, which `menu` searches.
+    Menu
+    Permissions
+    /// A second look before full access.
+    FullAccess
+    Help
+}
+
 pub struct App {
     /// DSH's address without the token, to show.
     pub base: str
-    /// DSH's address with the token. It is a secret, and only leaves when the person copies it.
-    priv address: str
+    /// DSH's address with the token. It is a secret, and only leaves when the person copies or opens it.
+    pub address: str
+    /// Why there is no browser to open on this computer, or "".
+    pub no_browser: str
     pub link: LinkState
     /// Why the link is down.
     pub why: str
@@ -27,11 +43,22 @@ pub struct App {
     pub here: str
     /// Prompts and cancelling are off for every session.
     pub watch_only: bool
-    /// The session list has the keyboard, and `cursor` is on one of its rows.
-    pub browsing: bool
-    pub cursor: u64
-    pub filter: str
-    pub help: bool
+    pub panel: Panel
+    pub finder: Picker
+    pub menu: Picker
+    /// What DSH waits for people to decide, in every session, oldest first.
+    pub asks: Vec<Ask>
+    /// The request on the screen has the keyboard, since `ask_since`.
+    pub on_ask: bool
+    pub ask_since: u64
+    /// The permissions that DSH was asked for and hasn't confirmed, or "".
+    pub changing: str
+    /// DSH is starting a session. `send_next` sends the prompt as soon as it is there.
+    pub starting: bool
+    priv send_next: bool
+    /// The prompts of this run, for Up.
+    pub sent: Vec<str>
+    pub history: History
     /// One line for the footer. The next key clears it.
     pub notice: str
     pub outbox: Vec<Order>
@@ -51,7 +78,7 @@ pub struct App {
     /// A session asked for on the command line. It opens once the list is in.
     priv wanted: str
     priv ids: Ids
-    priv quit_armed: bool
+    pub quit_armed: bool
     priv laid: (u64, u64, Shown)
     priv live_lines: u64
     /// Older messages came in at the top, so the bottom hasn't moved.
@@ -63,6 +90,7 @@ pub fn App.new(address: str, wanted: str, move ids: Ids) -> App {
     let a = App {
         base: ""
         address: ""
+        no_browser: ""
         link: .Starting
         why: ""
         sessions: []
@@ -74,10 +102,17 @@ pub fn App.new(address: str, wanted: str, move ids: Ids) -> App {
         mode: .Queue
         here: ""
         watch_only: false
-        browsing: false
-        cursor: 0
-        filter: ""
-        help: false
+        panel: .None
+        finder: Picker {}
+        menu: Picker {}
+        asks: []
+        on_ask: false
+        ask_since: 0
+        changing: ""
+        starting: false
+        send_next: false
+        sent: []
+        history: History.new()
         notice: ""
         outbox: []
         reading_older: false
@@ -121,15 +156,19 @@ pub fn App.read_only(a: App) -> bool {
 pub fn session_name(s: Session) -> str {
     let title = one_line(s.title)
     if !title.is_empty() { return title }
-    let short = s.id[0..std.num.min(s.id.len(), 8)].clone()
+    if s.blank { return NEW_SESSION }
+    let key = one_line(s.id.strip_prefix("session-") ?? s.id)
+    let short = key[0..key.floor_char_boundary(std.num.min(key.len(), 8))].clone()
     if s.parent.is_empty() { "Session $short" } else { "Subagent $short" }
 }
+
+const NEW_SESSION: str = "New session"
 
 /// The rows of the session list, as positions in `sessions`. Subagents stand under the session that is
 /// open, and nowhere else, because a busy session can have dozens. A filter searches all of them.
 pub fn App.rows(a: App) -> Vec<u64> {
     let out: Vec<u64> = []
-    let needle = std.text.lower(a.filter.trim())
+    let needle = std.text.lower(a.finder.filter.trim())
     if !needle.is_empty() {
         for i in 0..a.sessions.len() {
             let s = a.sessions[i]
@@ -168,6 +207,11 @@ pub fn App.receive(mut a: App, move msg: Msg) -> tui.Action {
             a.cookie = cookie
             a.reading_older = false
             a.listing = false
+            a.changing = ""
+            a.starting = false
+            // DSH asks again on the next connection.
+            a.asks = []
+            a.on_ask = false
             if state is .Live {
                 a.refresh()
                 a.follow()
@@ -176,7 +220,7 @@ pub fn App.receive(mut a: App, move msg: Msg) -> tui.Action {
         .Sessions(list) => {
             // The order changes as sessions do their work. The cursor stays on its session.
             let rows = a.rows()
-            let on = if a.cursor < rows.len() { a.sessions[rows[a.cursor]].id.clone() } else { "" }
+            let on = if a.finder.cursor < rows.len() { a.sessions[rows[a.finder.cursor]].id.clone() } else { "" }
             a.sessions = list
             a.listed = true
             a.list_done()
@@ -209,8 +253,31 @@ pub fn App.receive(mut a: App, move msg: Msg) -> tui.Action {
         }
         .PromptRefused { request, why } => {
             a.notice = "Not sent: ${one_line(why)}"
-            if a.timeline.take_prompt(request) is .Some(text) {
-                if a.input.is_empty() { a.input.set_text(text) }
+            a.give_back(request)
+        }
+        .CommandDone { request, why } => {
+            if request.is_empty() { a.changing = "" }
+            if why.is_empty() {
+                let _ = a.timeline.take_prompt(request)
+            } else {
+                a.notice = "DSH says: ${one_line(why)}"
+                a.give_back(request)
+            }
+        }
+        .Created { id, why } => {
+            a.starting = false
+            let send = std.mem.replace(mut a.send_next, false)
+            if !why.is_empty() { a.notice = "Couldn't start a session: ${one_line(why)}"; return .Redraw }
+            a.open_session(id)
+            a.refresh()
+            if send { a.submit() }
+        }
+        .Asked(ask) => a.take_ask(ask)
+        .AskOver { event } => a.drop_ask(event, .Withdrawn)
+        .Answered { event, why } => {
+            if why.is_empty() { a.drop_ask(event, .Accepted) } else {
+                a.notice = "The answer didn't get through: ${one_line(why)}"
+                for i in 0..a.asks.len() { if a.asks[i].event == event { a.asks[i].retry() } }
             }
         }
         .ListFailed { why } => {
@@ -219,8 +286,18 @@ pub fn App.receive(mut a: App, move msg: Msg) -> tui.Action {
         }
         .Problem(why) => { a.notice = one_line(why) }
         .OpenSession(id) => a.open_session(id)
+        .Run(action) => return a.run(action)
+        .PickRow(row) => { a.menu.cursor = row; return a.pick_row() }
+        .PickChoice(row) => a.pick_choice(row)
     }
     .Redraw
+}
+
+/// Puts a prompt that wasn't sent back into the box, unless something new is in there.
+priv fn App.give_back(mut a: App, request: str) {
+    if a.timeline.take_prompt(request) is .Some(text) {
+        if a.input.is_empty() { a.input.set_text(text) }
+    }
 }
 
 priv fn App.refresh(mut a: App) {
@@ -241,11 +318,18 @@ pub fn App.tick(mut a: App, now: u64) {
     if !a.listing && now >= a.listed_at + LIST_EVERY_MS { a.refresh() }
 }
 
+/// Reads the list and the open session again, because a person asked for it.
+pub fn App.reload(mut a: App) {
+    a.asked = true
+    a.refresh()
+    a.follow()
+}
+
 /// Puts the cursor on a session, or on the nearest row if that one is gone.
 priv fn App.point_at(mut a: App, id: str) {
     let rows = a.rows()
-    a.cursor = std.num.min(a.cursor, rows.len().saturating_sub(1))
-    for i in 0..rows.len() { if a.sessions[rows[i]].id == id { a.cursor = i } }
+    a.finder.cursor = std.num.min(a.finder.cursor, rows.len().saturating_sub(1))
+    for i in 0..rows.len() { if a.sessions[rows[i]].id == id { a.finder.cursor = i } }
 }
 
 priv fn App.open_parent(a: App) -> str {
@@ -258,7 +342,7 @@ priv fn App.follow(mut a: App) {
     a.outbox.push(.Follow { session: a.open.clone(), parent: a.open_parent() })
 }
 
-priv fn App.read_older(mut a: App) {
+pub fn App.read_older(mut a: App) {
     if !(a.link is .Live) || !a.timeline.loaded || !a.timeline.has_more || a.reading_older { return }
     a.reading_older = true
     a.outbox.push(.Older { cookie: a.cookie.clone(), session: a.open.clone(), parent: a.open_parent(), before: a.timeline.first_seq })
@@ -291,145 +375,96 @@ priv fn App.open_first(mut a: App) {
     if !pick.is_empty() { a.open_session(pick) }
 }
 
-priv fn App.open_session(mut a: App, id: str) {
-    a.browsing = false
-    a.filter = ""
+pub fn App.open_session(mut a: App, id: str) {
+    a.panel = .None
+    a.finder.filter = ""
     if a.open == id { return }
     a.open = id.clone()
     a.timeline = Timeline.new()
-    if a.current() is .Some(s) { a.timeline.title = session_name(s) }
+    a.timeline.title = match a.current() { .Some(s) => session_name(s), .None => NEW_SESSION }
+    a.history = History.new()
+    a.changing = ""
     a.laid = (std.u64.MAX, 0, a.shown)
     a.lines = []
     a.live_lines = 0
     a.scroll = 0
     a.reading_older = false
     a.follow()
+    a.focus_ask()
 }
 
-// ---- Keys ------------------------------------------------------------------
-
-priv fn is_ctrl(ev: terminal.Event, letter: u32) -> bool {
-    tui.matches_chord(tui.chord(letter, terminal.MOD_CTRL), ev)
-}
-
-priv fn is_plain(ev: terminal.Event, code: u32) -> bool {
-    tui.matches_chord(tui.chord(code, 0), ev)
-}
-
-/// Older messages load by themselves when someone gets to the top.
-priv fn App.scroll_up(mut a: App, lines: u64) {
-    a.scroll += lines
-    if a.scroll + a.page + 2 >= a.lines.len() { a.read_older() }
-}
-
-/// `bytes` is where a paste keeps its text.
-pub fn App.handle(mut a: App, ev: terminal.Event, bytes: [u8]) -> tui.Action {
-    match ev {
-        .Mouse { kind, .. } => {
-            if kind == terminal.MOUSE_SCROLL_UP { a.scroll_up(3); return .Redraw }
-            if kind == terminal.MOUSE_SCROLL_DOWN { a.scroll = a.scroll.saturating_sub(3); return .Redraw }
-            return .None
-        }
-        .Paste { span } => {
-            let from = span.off.to_u64()
-            let text = std.text.from_utf8_lossy(bytes[from..from + span.len.to_u64()])
-            if a.browsing {
-                a.filter.push(one_line(text))
-                a.cursor = 0
-            } else {
-                let _ = a.input.paste(text)
-            }
-            return .Redraw
-        }
-        .Key { kind, .. } => {
-            if kind == terminal.KEY_RELEASE { return .None }
-        }
-        _ => return .None
-    }
-    if is_ctrl(ev, 'c') { return a.interrupt() }
-    a.quit_armed = false
-    a.notice = ""
-    if a.help {
-        a.help = false
-        return .Redraw
-    }
-    if is_plain(ev, terminal.KEY_F1) { a.help = true; return .Redraw }
-    if is_ctrl(ev, 'b') || is_plain(ev, terminal.KEY_TAB) { a.browse(!a.browsing); return .Redraw }
-    if is_ctrl(ev, 'r') { a.asked = true; a.refresh(); a.follow(); return .Redraw }
-    if is_ctrl(ev, 'o') {
-        if a.timeline.loaded && !a.timeline.has_more { a.notice = "This is the whole session" }
-        a.read_older()
-        return .Redraw
-    }
-    if is_ctrl(ev, 't') { a.shown = Shown { reasoning: !a.shown.reasoning, ..a.shown }; return .Redraw }
-    if is_ctrl(ev, 'e') { a.shown = Shown { tools: !a.shown.tools, ..a.shown }; return .Redraw }
-    if is_ctrl(ev, 'g') { a.scroll = 0; return .Redraw }
-    if is_ctrl(ev, 's') { a.switch_mode(); return .Redraw }
-    if is_ctrl(ev, 'l') { a.copy_address(); return .Redraw }
-    if is_plain(ev, terminal.KEY_PAGE_UP) { a.scroll_up(a.page); return .Redraw }
-    if is_plain(ev, terminal.KEY_PAGE_DOWN) { a.scroll = a.scroll.saturating_sub(a.page); return .Redraw }
-    if a.browsing { return a.browse_key(ev) }
-    if ev is .Key { code, mods, kind, .. } {
-        if a.input.handle_key(tui.KeyEvent { code, mods, kind }) is .Submit { a.submit() }
-    }
-    .Redraw
-}
-
-priv fn App.browse(mut a: App, on: bool) {
-    a.browsing = on
-    a.filter = ""
-    a.cursor = 0
+/// Shows the session list with the cursor on the open session.
+pub fn App.browse(mut a: App) {
+    a.panel = .Sessions
+    a.finder = Picker {}
     a.point_at(a.open.clone())
 }
 
-priv fn App.browse_key(mut a: App, ev: terminal.Event) -> tui.Action {
-    let rows = a.rows()
-    if is_plain(ev, terminal.KEY_ESCAPE) {
-        if a.filter.is_empty() { a.browsing = false } else { a.browse(true) }
-        return .Redraw
-    }
-    if is_plain(ev, terminal.KEY_UP) { a.cursor = a.cursor.saturating_sub(1); return .Redraw }
-    if is_plain(ev, terminal.KEY_DOWN) {
-        if a.cursor + 1 < rows.len() { a.cursor += 1 }
-        return .Redraw
-    }
-    if is_plain(ev, terminal.KEY_ENTER) {
-        if a.cursor < rows.len() {
-            let id = a.sessions[rows[a.cursor]].id.clone()
+/// Starts a session in the open one's folder. One that is there already and still empty will do. With
+/// `send`, the text in the prompt box goes to it.
+pub fn App.start_session(mut a: App, send: bool) {
+    if a.starting { return }
+    if !(a.link is .Live) { a.notice = "Not connected to DSH yet"; return }
+    if a.watch_only { a.notice = "This mirror only watches. Start it without --read-only to start sessions."; return }
+    if a.timeline.loaded && a.timeline.is_blank() && !a.read_only() { a.notice = "This session is new. Type a prompt to begin."; return }
+    let cwd = match a.current() { .Some(s) => s.cwd, .None => a.timeline.cwd.clone() }
+    if cwd.is_empty() { cwd = a.here.clone() }
+    for s in a.sessions {
+        if s.blank && s.cwd == cwd && s.parent.is_empty() && s.id != a.open {
+            let id = s.id.clone()
             a.open_session(id)
-        }
-        return .Redraw
-    }
-    if is_plain(ev, terminal.KEY_BACKSPACE) {
-        let end = a.filter.len().saturating_sub(1)
-        while !a.filter.is_char_boundary(end) { end -= 1 }
-        a.filter = a.filter[0..end].clone()
-        a.cursor = 0
-        return .Redraw
-    }
-    if ev is .Key { code, mods, .. } {
-        let printable = code >= 32 && code != 127 && code < 0xE000 && (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) == 0
-        if printable && !terminal.is_term_hazard(code) {
-            a.filter.push(std.text.from_scalar(code))
-            a.cursor = 0
+            if send { a.submit() }
+            return
         }
     }
-    .Redraw
+    a.starting = true
+    a.send_next = send
+    a.outbox.push(.Create { cookie: a.cookie.clone(), cwd })
 }
 
-priv fn App.switch_mode(mut a: App) {
-    a.mode = if a.mode is .Queue { .Steer } else { .Queue }
-    a.notice = if a.mode is .Queue { "Prompts now wait for the running turn to end" } else { "Prompts now steer the running turn" }
+// ---- Sending ---------------------------------------------------------------
+
+/// Says why nothing can be sent to the open session, if so.
+pub fn App.explain_refusal(mut a: App, what: str) -> bool {
+    if !(a.link is .Live) { a.notice = "Not connected to DSH yet, so you can't $what" }
+    else if a.watch_only { a.notice = "This mirror only watches. Start it without --read-only to $what." }
+    else if a.open.is_empty() { a.notice = "Open a session first" }
+    else if a.read_only() { a.notice = "This is a subagent's session. You can watch it, but not $what." }
+    else { return false }
+    true
 }
 
-priv fn App.copy_address(mut a: App) {
-    if a.address.is_empty() { return }
-    a.outbox.push(.CopyAddress { url: a.address.clone() })
-    a.notice = "Copied DSH's address. It holds the token, so paste it only into your own browser."
+/// Runs a slash command that nobody typed, so nothing shows in the transcript until DSH answers.
+pub fn App.command(mut a: App, line: str) {
+    a.outbox.push(.Command { cookie: a.cookie.clone(), session: a.open.clone(), request: "", mode: .Queue, line: line.clone() })
 }
 
-/// Ctrl+C stops the turn that is running. With nothing to stop, two in a row quit.
-priv fn App.interrupt(mut a: App) -> tui.Action {
+pub fn App.submit(mut a: App) {
+    let text = a.input.text()
+    if text.trim().is_empty() { return }
+    if a.starting { a.send_next = true; return }
+    if a.link is .Live && a.open.is_empty() && !a.watch_only { a.start_session(true); return }
+    if a.explain_refusal("send prompts") { return }
+    a.sent.push(text.clone())
+    if a.takes_words() {
+        a.input.clear()
+        a.answer(text)
+        return
+    }
+    let request = a.ids.next()
+    a.timeline.add_prompt(request, text)
+    // The list says so only the next time it is read.
+    for i in 0..a.sessions.len() { if a.sessions[i].id == a.open { a.sessions[i].blank = false } }
+    // There is nothing to steer between turns.
+    let mode: PromptMode = if a.timeline.running { a.mode } else { .Queue }
+    let (cookie, session) = (a.cookie.clone(), a.open.clone())
+    a.outbox.push(if text.starts_with("/") { .Command { cookie, session, request, mode, line: text } } else { .Prompt { cookie, session, request, mode, text } })
+    a.input.clear()
+    a.scroll = 0
+}
+
+/// Stops the turn that is running, and otherwise gets ready to quit: two in a row do.
+pub fn App.interrupt(mut a: App) -> tui.Action {
     if a.quit_armed { return .Quit }
     a.quit_armed = true
     if a.timeline.running && a.link is .Live && !a.read_only() {
@@ -439,22 +474,6 @@ priv fn App.interrupt(mut a: App) -> tui.Action {
         a.notice = "Press Ctrl+C again to quit"
     }
     .Redraw
-}
-
-priv fn App.submit(mut a: App) {
-    let text = a.input.text()
-    if text.trim().is_empty() { return }
-    if !(a.link is .Live) { a.notice = "Not connected to DSH yet, so nothing was sent"; return }
-    if a.open.is_empty() { a.notice = "Open a session first"; return }
-    if a.watch_only { a.notice = "This mirror only watches. Start it without --read-only to send prompts."; return }
-    if a.read_only() { a.notice = "This is a subagent's session. You can watch it, but not prompt it."; return }
-    let request = a.ids.next()
-    a.timeline.add_prompt(request, text)
-    // There is nothing to steer between turns.
-    let mode: PromptMode = if a.timeline.running { a.mode } else { .Queue }
-    a.outbox.push(.Prompt { cookie: a.cookie.clone(), session: a.open.clone(), request, mode, text })
-    a.input.clear()
-    a.scroll = 0
 }
 
 // ---- Layout ----------------------------------------------------------------

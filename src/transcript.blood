@@ -19,8 +19,22 @@ pub fn tool_summary(arguments: str) -> str {
         let value = json_text(root, key)
         if !value.trim().is_empty() { return one_line(value) }
     }
+    if root.get("questions") is .Some(questions) {
+        let at = questions.elems()
+        if at.next(questions) is .Some(first) { return one_line(json_text(first, "question")) }
+    }
     if root.len() == 0 { return "" }
     one_line(arguments)
+}
+
+/// The command or the file itself, for someone who has to allow it.
+pub fn tool_subject(arguments: str) -> str {
+    let doc = std.json.Doc.parse(arguments) catch { std.json.Bad { .. } => return arguments.clone() }
+    for key in ["command", "code", "file_path", "path", "url"] {
+        let value = json_text(doc.root(), key)
+        if !value.trim().is_empty() { return value }
+    }
+    tool_summary(arguments)
 }
 
 priv fn blank(mut out: Vec<Line>) {
@@ -76,6 +90,7 @@ priv fn item_lines(mut out: Vec<Line>, item: Item, width: u64, shown: Shown) {
         .Info => {
             let text = ui.tokens.fit("${item.title}  ${one_line(item.text)}", text_cols(width), .Right)
             out.push(Line { mark: "·", pieces: [plain(text, .Faint)] })
+            if !item.detail.is_empty() { push_text(mut out, item.detail, width, Look { tone: .Quiet }, Line {}, MAX_TOOL_LINES) }
         }
         .Warning | .Failure => {
             let tone: Tone = if item.kind is .Failure { .Bad } else { .Warn }
